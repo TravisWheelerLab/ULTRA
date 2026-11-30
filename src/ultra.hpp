@@ -18,6 +18,7 @@
 #include "JSONFileWriter.hpp"
 #include "RepeatFileWriter.hpp"
 #include "RepeatSplitter.hpp"
+#include "SequenceStream.hpp"
 #include "TabFileWriter.hpp"
 #include "cli.hpp"
 #include "mask.hpp"
@@ -27,7 +28,7 @@
 
 class Ultra;
 
-// The model and splitter one worker thread analyses windows with.
+// The model and splitter one worker thread analyses sequences with.
 typedef struct s_uthread {
   int id;
   Ultra *ultra;
@@ -44,56 +45,42 @@ public:
   std::vector<FILE *> outs;
 
   int numberOfThreads = 1;
-  int minReaderSize = 100;
 
   FILE *settings_out;
 
   float scoreThreshold = 0.0;
 
-  bool outputRepeatSequence = true;
-  bool outputReadID = false;
-  bool multithreading = false;
   bool shuffleSequence = false;
 
-  bool storeSequence = false;
-  bool storeTraceback = false;
-  bool storeScores = false;
-  bool storeProfileNumbers = false;
-
-  bool canOutput = false;
-  bool firstRepeat = true;
   unsigned long repeatBuffer = 2000;
 
   unsigned long long total_coverage = 0;
   unsigned long long last_seq_id = 0;
   unsigned long long last_rep_end = 0;
 
-  bool storeTraceAndSequence = false;
-
   std::unordered_map<unsigned long long, std::vector<mregion> *> masks_for_seq{};
   std::vector<RepeatRegion *> outRepeats{};
   std::vector<UModel *> models{};
 
-  int count = 0;
-  int passID = 0;
   std::vector<uthread *> threads{};
-  int correctedReadIDs = -1;
 
   void StoreMaskForRegion(RepeatRegion *r);
 
   void AnalyzeFile();
-  void AnalyzeFileWithThread();
-  void AnalyzeFileWithWorkers();
-  void FindRepeatsInWindow(SequenceWindow *sequence, uthread *thrd,
-                           std::vector<RepeatRegion *> &repeats);
-  void BeginWindow(SequenceWindow *sequence);
-  void FinishWindow(std::vector<RepeatRegion *> &repeats);
+  void ProcessRepeat(RepeatRegion *r, SequenceWindow *sequence, UMatrix *matrix,
+                     uthread *thrd);
 
-  // Read ids of the window being applied and of the oldest window that may
-  // still have repeats to come
+  // One SequenceStream, or StreamScheduler with threads
+  void AnalyzeFileStreaming();
+  // Hands repeats, complete and in sequence order, to the output queue.
+  void DeliverRepeats(std::vector<RepeatRegion *> &repeats);
+  // OutputRepeats keeps the repeats of the last JOIN_READS batches, which
+  // may still be joined with the next ones.
+  static const unsigned long long JOIN_READS = 3;
+  StreamStats streamStats;
+
+  // Read id of the last batch delivered
   unsigned long long activeReadID = 0;
-  unsigned long long smallestReadID = 0;
-  void AnalyzeSequenceWindow(SequenceWindow *sequence, uthread *thrd);
   void OutputRepeats(bool flush = false);
   void OutputRepeat(RepeatRegion *r, bool isSubRep = false);
 
@@ -102,18 +89,12 @@ public:
   void OutputULTRASettings();
   void InitializeWriter();
 
-  void CorrectOverlap(int maxReadID);
-
-  double Log2PvalForScore(float score, float period) const;
   double PvalForScore(float score) const;
 
   SequenceWindow *GetSequenceWindow(SequenceWindow *seq);
 
-  unsigned long long SmallestReadID();
-
   void SortRepeatRegions();
   unsigned long long Coverage();
-
 
   Ultra(Settings *settings);
   ~Ultra();
@@ -123,6 +104,5 @@ class CompareRepeatOrder {
 public:
   bool operator()(RepeatRegion *lhs, RepeatRegion *rhs);
 };
-
 
 #endif /* ultra_hpp */

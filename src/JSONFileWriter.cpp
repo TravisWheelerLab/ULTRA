@@ -40,8 +40,7 @@ std::string JSONFileWriter::StringForSubRepeat(RepeatRegion *r, int split_index,
   repeatString += "\"Start\": ";
   repeatString += std::to_string(start);
   repeatString += ",\n\"Consensus\": \"";
-  // Converting to a c string is important.
-  // ...Dunno why, but here we are
+  // Appended as a C string, so it ends at the first NUL
   repeatString += r->consensi->at(consensusPosition).c_str();
 
   repeatString += "\"}";
@@ -116,11 +115,6 @@ void JSONFileWriter::WriteRepeat(RepeatRegion *repeat) {
     this->OutputJSONKeyValue("Consensus", repeat->string_consensus, true);
   } else if (owner->settings->max_consensus_period >= 0) {
     this->OutputJSONKeyValue("Consensus", ".", true);
-  }
-
-  // --show_wid: the window (read) the repeat was found in
-  if (owner->settings->show_wid) {
-    this->OutputJSONKeyValue("WindowID", std::to_string(repeat->readID));
   }
 
   if (owner->settings->show_seq) {

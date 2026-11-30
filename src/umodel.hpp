@@ -1,18 +1,23 @@
 /*
  umodel.hpp
-
-
  */
 #ifndef umodel_hpp
 #define umodel_hpp
 
 #include "SequenceWindow.hpp"
+#include "ColumnTeam.hpp"
 #include "umatrix.hpp"
+#include <memory>
 #include <stdint.h>
 #include <vector>
 
 // Cells per block in the steady column's indel loops.
 #define STEADY_LANES 4
+// Only a model with at least STEADY_TEAM_MIN_CELLS cells per column shares
+// its columns with a team (a smaller one is over before helpers could start).
+#define STEADY_TEAM_MIN_CELLS 4000
+// CalculateColumns uses the team for at least this many columns
+#define WAVE_MIN_COLUMNS 64
 
 // Floats per window position that the blocked kernel keeps (see
 // PositionEmissions).
@@ -64,8 +69,9 @@ private:
   std::vector<float> values;
 };
 class UModel {
+  friend struct SparseWalk;
+
 public:
-  // Class variables
   UMatrix *matrix;
 
   // (tp = transition probabilities)
@@ -79,10 +85,9 @@ public:
   float periodDecay = 0.9;
   float periodDecayOffset = 0.0;
 
-  // If true then pt_zeroToMatch = tp_zeroToMatch / matrix->maxPeriod
+  // If true then tp_zeroToMatch is divided by matrix->maxPeriod
   bool adjustForMaximumPeriod = false;
 
-  // Eventually this will need to be expanded for proteins
   float matchProbabilities[5][5]{{1.0, .3, .2, .3, .2},           // [N][*]
                                  {1.00, 0.61, 0.13, 0.13, 0.13},  // [T][*]
                                  {1.00, 0.13, 0.61, 0.13, 0.13},  // [C][*]
@@ -94,9 +99,6 @@ public:
 
   float windowedWeight = 0.75;
 
-  //  float matchScores[256][5][5];
-  // float backgroundScores[256][5];
-
   float logmp[5][5];
   float lbp[5][5];
   float mscore[5][5];
@@ -105,10 +107,6 @@ public:
 
   bool immediateTransitionToRepeat = false;
   bool adjustMatchMismatchMatrix = true;
-
-  // Methods
-
-  // void    CalculateEmissionScores (unsigned char symbolFreq);
 
   void SetMatchProbabilities(float p);
   void SetATCGProbabilities(float A, float T, float C, float G);
@@ -123,11 +121,39 @@ public:
                               bool *canBeRepetitive = NULL);
   void CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive = NULL);
 
+  // Recomputes the insertion and deletion rows of the last complete column
+  // from the match scores and the sequence, as their first column computes
+  // them. Every later column updates them from the column before (adding the
+  // change of a sliding sum), so their rounding errors add up column after
+  // column; call this periodically on long runs.
+  void ReanchorIndelCells(SequenceWindow *seq);
+
   // Fill steady-state columns with the fast kernels (the result is the same
   // either way; false is for testing)
   bool fastColumns = true;
 
+  // Threads that help compute the steady columns (see ColumnTeam); the
+  // result is the same with any number of them.
+  ColumnTeam *team = nullptr;
+  void PlanTeam();
+  // Whether the model shares its columns with a team (PlanTeam found it big
+  // enough)
+  bool SplitsColumns() const { return !columnCells.empty(); }
+
+  // Computes the columns of positions nucIndex .. nucIndex + count - 1 (whose
+  // symbols are in seq), as count calls of CalculateCurrentColumn do, with
+  // the team if there is one (see WaveWork).
+  void CalculateColumns(SequenceWindow *seq, int nucIndex, size_t count);
+
 private:
+  void ReanchorIndelCellsRange(SequenceWindow *seq, size_t oFrom, size_t oTo);
+  // An insertion or deletion cell's score in the first column it can be in,
+  // from the match score it comes from (CalculateGeneralRows and
+  // ReanchorIndelCells)
+  float FirstInsertionScore(SequenceWindow *seq, int nucIndex,
+                            float parentScore, const cell &d);
+  float FirstDeletionScore(SequenceWindow *seq, int nucIndex, float parentScore,
+                           const cell &d);
   PositionEmissions positionEmissions;
   // Per-order scratch for the steady-state column
   std::vector<float> orderBest;
@@ -136,9 +162,23 @@ private:
 
   void CalculateGeneralRows(SequenceWindow *seq, int nucIndex, int startRow);
   void SteadyColumn(const symbol *seq, size_t i, size_t nOrders);
-  void CalculateSteadyColumnFused(const symbol *seq, size_t i,
-                                  size_t nOrders);
-  void CalculateSteadyColumn(const symbol *seq, size_t i, size_t nOrders);
+  // Orders oFrom..oTo of the steady column cur (position i), except its
+  // background row: bg (from row bgFrom) is the running maximum of the exits
+  // to it, which these orders raise.
+  void SteadyOrders(const symbol *seq, size_t i, size_t cur, size_t oFrom,
+                    size_t oTo, float &bg, int &bgFrom);
+  void CalculateSteadyColumnFused(const symbol *seq, size_t i, size_t cur,
+                                  size_t oFrom, size_t oTo, float &bg,
+                                  int &bgFrom);
+  void CalculateSteadyColumn(const symbol *seq, size_t i, size_t cur,
+                             size_t oFrom, size_t oTo, float &bg, int &bgFrom);
+  // Sharing orders among a team (PlanTeam, Share)
+  std::vector<double> columnCells; // cells of orders below o, by o
+  std::vector<double> anchorCost;  // ReanchorIndelCells's, likewise
+  size_t Share(const std::vector<double> &prefix, size_t k, size_t n) const;
+  struct Wave;
+  std::unique_ptr<Wave> wave_;
+  static void WaveWork(void *arg, size_t k, size_t n);
   bool UseBlockedKernel() const {
     return UsesBlockedKernel(matrix->maxInsertions, matrix->maxDeletions);
   }
@@ -147,7 +187,6 @@ private:
 
 public:
 
-  // Clas management
   UModel(int maxPeriod, int maxInsertions, int maxDeletions, int matrixLength);
 
   ~UModel();

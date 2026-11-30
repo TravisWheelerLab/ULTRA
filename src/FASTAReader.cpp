@@ -10,7 +10,6 @@ bool FASTAReader::ReadSpecialLine() {
     sequenceName = line.substr(1, std::string::npos);
     sequenceID++;
     symbolsReadInSeq = 0;
-    overlapLength = 0;
     linePlace = READ_ALL;
     return true;
   }
@@ -18,124 +17,39 @@ bool FASTAReader::ReadSpecialLine() {
   return false;
 }
 
-bool FASTAReader::CopyOverlapBufferFromWindow(SequenceWindow *window,
-                                              unsigned long ol) {
-
-  if (ol > window->length)
-    ol = window->length;
-
-  overlapLength = ol;
-
-  symbol *ov = &window->newSeq[window->length] - ol;
-
-  for (unsigned long i = 0; i < ol; ++i) {
-    // printf("%i vs %i\n", i, ol);
-    overlapBuffer[i] = ov[i];
-  }
-
-  return true;
-}
-
 bool FASTAReader::FillWindows(size_t limit) {
-
-  // printf("************\nFILLING\n************\n");
   if (doneReadingFile) {
-    //   printf("*****************************\nDONE.\n*********");
     if (file.is_open())
       file.close();
     return true;
   }
 
-  // If readWholeFile is set to true, then this function is only called
-  // once....
-  if (readWholeFile) {
+  size_t filled = 0;
+  // Stopping early loses nothing: the window that reaches the end of the
+  // file takes the rest of it, so nothing stays buffered.
+  while (filled < limit && !waitingWindows.empty() &&
+         (!doneReadingFile || linePlace != READ_ALL)) {
 
-    SequenceWindow *win;
+    SequenceWindow *win = GetWaitingWindow();
+    if (ReadWindow(win) == false) {
+      return false;
+    }
 
-    // Read all the sequences
-    while (!doneReadingFile || linePlace != READ_ALL) {
-      if (waitingWindows.empty()) {
-        win = new SequenceWindow(maxSeqLength, maxOverlapLength);
-      }
-
-      else {
-        win = GetWaitingWindow();
-      }
-
-      if (!ReadWindow(win)) {
-        return false;
-      }
-
+    if (win->length > 0) {
       AddReadyWindow(win);
-    }
-
-  }
-
-  else {
-    size_t filled = 0;
-    // Stopping early loses nothing: the window that reaches the end of the
-    // file takes the rest of it, so nothing stays buffered.
-    while (filled < limit && !waitingWindows.empty() &&
-           (!doneReadingFile || linePlace != READ_ALL)) {
-
-      SequenceWindow *win = GetWaitingWindow();
-      if (ReadWindow(win) == false) {
-        return false;
-      }
-
-      if (win->length > 0) {
-        AddReadyWindow(win);
-        ++filled;
-      } else
-        AddWaitingWindow(win);
-    }
+      ++filled;
+    } else
+      AddWaitingWindow(win);
   }
 
   return true;
 }
 
-/*
-
-void FASTAReader::CreateRandomWindow(SequenceWindow *window) {
-
-    double prob[4] = {A_pctg, T_pctg, C_pctg, G_pctg};
-    symbol sym[4] = {N_A, N_T, N_C, N_G};
-    for (int i = 0; i < window->maxLength; ++i) {
-
-
-        double d = (double) (rand() % 10000000);
-        d = d / 10000000.0;
-        double tot = 0.0;
-
-        symbol s = N_N;
-
-        for (int j = 0; j < 4; ++j) {
-            tot += prob[j];
-
-            if (d < tot) {
-                s = sym[j];
-                break;
-            }
-        }
-
-        window->seq[i] = s;
-    }
-
-    window->length = window->maxLength;
-
-}
-
- */
-
 bool FASTAReader::ReadWindow(SequenceWindow *window) {
 
   bool resetSymbolCount = false;
 
-  window->PrepareWindow(sequenceName, sequenceID, symbolsReadInSeq,
-                        overlapLength);
-
-  if (overlapLength > 0)
-    window->CopyOverlap(overlapBuffer);
+  window->PrepareWindow(sequenceName, sequenceID, symbolsReadInSeq);
 
   while (true) {
     if (linePlace >= 0 && linePlace < READ_ALL) {
@@ -159,8 +73,7 @@ bool FASTAReader::ReadWindow(SequenceWindow *window) {
       // We're just beginning
       else {
         symbolsReadInSeq = 0;
-        window->PrepareWindow(sequenceName, sequenceID, symbolsReadInSeq,
-                              overlapLength);
+        window->PrepareWindow(sequenceName, sequenceID, symbolsReadInSeq);
       }
     }
 
@@ -185,9 +98,6 @@ bool FASTAReader::ReadWindow(SequenceWindow *window) {
   if (shuffle) {
     ShuffleSequenceWindow(window);
   }
-
-  if (symbolsReadInSeq >= maxOverlapLength)
-    CopyOverlapBufferFromWindow(window, maxOverlapLength);
 
   window->readID = readID++;
 
@@ -253,31 +163,11 @@ bool FASTAReader::AddWaitingWindow(SequenceWindow *window) {
   return true;
 }
 
-/*
- SequenceWindow* FASTAReader::GetWindow() {
-
- if (readyWindows.size() > 0) {
- SequenceWindow* window = readyWindows.top();
- readyWindows.pop();
-
- return window;
- }
-
- return NULL;
- }
-
- void FASTAReader::ReturnWindow(SequenceWindow* window) {
- // Right now we don't do any checks, we just add it to the waitingWindows
- waitingWindows.push_back(window);
- }
- */
 FASTAReader::FASTAReader(std::string filePath, int mxWindows,
-                         unsigned long mxSeqLength,
-                         unsigned long mxOverlapLength) {
+                         unsigned long mxSeqLength) {
 
   total_seq_length = 0;
 
-  overlapLength = 0;
   sequenceName = "";
   sequenceID = 0;
   readID = 0;
@@ -285,50 +175,27 @@ FASTAReader::FASTAReader(std::string filePath, int mxWindows,
 
   isReading = false;
 
-  readWholeFile = false;
-
-  A_pctg = 0.3;
-  T_pctg = 0.3;
-  C_pctg = 0.2;
-  G_pctg = 0.2;
-
   if (pthread_mutex_init(&waitingLock, NULL) != 0) {
     fprintf(stderr, "Failed to create waiting mutex. Exiting.\n");
-    exit(-1);
+    exit(1);
   }
 
   if (pthread_mutex_init(&readyLock, NULL) != 0) {
     fprintf(stderr, "Failed to create ready mutex. Exiting.\n");
-    exit(-1);
+    exit(1);
   }
 
-  if (mxWindows == -1) {
-    readWholeFile = true;
-  }
-
-  else {
-    windows.reserve(mxWindows + 1);
-    waitingWindows.reserve(mxWindows + 1);
-    readyWindows.reserve(mxWindows + 1);
-  }
+  windows.reserve(mxWindows + 1);
+  waitingWindows.reserve(mxWindows + 1);
+  readyWindows.reserve(mxWindows + 1);
 
   doneReadingFile = false;
 
   maxWindows = mxWindows;
   maxSeqLength = mxSeqLength;
-  maxOverlapLength = mxOverlapLength;
-
-  overlapBuffer = (symbol *)malloc(sizeof(symbol) * (maxOverlapLength + 1));
-
-  // waitingWindows(mxWindows + 1);
-  // readyWindows = std::priority_queue<SequenceWindow*,
-  // std::deque<SequenceWindow*>, CompareSequenceWindows>(mxWindows + 1);
 
   for (int i = 0; i < maxWindows; ++i) {
-    SequenceWindow *newWindow =
-        new SequenceWindow(maxSeqLength, maxOverlapLength);
-    newWindow->windowID = i;
-
+    SequenceWindow *newWindow = new SequenceWindow(maxSeqLength);
     AddWaitingWindow(newWindow);
     windows.push_back(newWindow);
   }
@@ -336,7 +203,7 @@ FASTAReader::FASTAReader(std::string filePath, int mxWindows,
   file.open(filePath, std::ios::in);
   if (!file.is_open()) {
     fprintf(stderr, "Unable to open file: %s\n", filePath.c_str());
-    exit(-1);
+    exit(1);
   }
 
   line.reserve(4086);
@@ -344,71 +211,10 @@ FASTAReader::FASTAReader(std::string filePath, int mxWindows,
   linePlace = 0;
 }
 
-FASTAReader::FASTAReader(unsigned long rn, int maxWindows,
-                         unsigned long maxSeqLength,
-                         unsigned long maxOverlapLength) {
-  doneReadingFile = false;
-  symbolsReadInSeq = 0;
-
-  total_seq_length = 0;
-
-  readID = 0;
-
-  A_pctg = 0.3;
-  T_pctg = 0.3;
-  C_pctg = 0.2;
-  G_pctg = 0.2;
-
-  unsigned int seed = (unsigned int)(time(NULL) + getpid());
-  sequenceName = std::to_string(seed);
-  srand(seed);
-
-  if (pthread_mutex_init(&waitingLock, NULL) != 0) {
-    fprintf(stderr, "Failed to create waiting mutex. Exiting.\n");
-    exit(-1);
-  }
-
-  if (pthread_mutex_init(&readyLock, NULL) != 0) {
-    fprintf(stderr, "Failed to create ready mutex. Exiting.\n");
-    exit(-1);
-  }
-
-  if (maxWindows == -1) {
-    readWholeFile = true;
-
-  }
-
-  else {
-    windows.reserve(maxWindows + 1);
-    waitingWindows.reserve(maxWindows + 1);
-    readyWindows.reserve(maxWindows + 1);
-  }
-
-  doneReadingFile = false;
-
-  maxWindows = maxWindows;
-  maxSeqLength = maxSeqLength;
-  maxOverlapLength = 0;
-
-  // waitingWindows(mxWindows + 1);
-  // readyWindows = std::priority_queue<SequenceWindow*,
-  // std::deque<SequenceWindow*>, CompareSequenceWindows>(mxWindows + 1);
-
-  for (int i = 0; i < maxWindows; ++i) {
-    SequenceWindow *newWindow =
-        new SequenceWindow(maxSeqLength, maxOverlapLength);
-    newWindow->windowID = i;
-
-    AddWaitingWindow(newWindow);
-    windows.push_back(newWindow);
-  }
-}
-
 FASTAReader::~FASTAReader() {
   if (file.is_open())
     file.close();
 
-  free(overlapBuffer);
   for (int i = 0; i < maxWindows; ++i) {
     delete windows[i];
   }

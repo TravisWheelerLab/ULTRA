@@ -35,12 +35,15 @@ set(HPP_FILES
         src/FASTAReader.hpp
         src/FileReader.hpp
         src/SequenceWindow.hpp
+        src/SequenceStream.hpp
+        src/SparseWalk.hpp
+        src/StreamScheduler.hpp
+        src/ColumnTeam.hpp
         src/Symbol.hpp
         src/repeat.hpp
         src/ultra.hpp
         src/umatrix.hpp
         src/umodel.hpp
-        src/umodeldriver.hpp
         src/BEDFileWriter.hpp
         src/TabFileWriter.hpp
         src/RepeatFileWriter.hpp
@@ -55,13 +58,15 @@ set(CPP_FILES
         src/FASTAReader.cpp
         src/FileReader.cpp
         src/SequenceWindow.cpp
+        src/SequenceStream.cpp
+        src/StreamScheduler.cpp
+        src/ColumnTeam.cpp
         src/Symbol.cpp
         src/main.cpp
         src/repeat.cpp
         src/ultra.cpp
         src/umatrix.cpp
         src/umodel.cpp
-        src/umodeldriver.cpp
         src/BEDFileWriter.cpp
         src/TabFileWriter.cpp
         src/JSONFileWriter.cpp

@@ -3,12 +3,36 @@
 //
 
 #include "cli.hpp"
+#include "SequenceStream.hpp"
 #include "umodel.hpp"
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <iostream>
+#include <queue>
+#include <sys/stat.h>
 #include <vector>
+
+namespace {
+
+// Planning (Settings::plan_threads): the input is big enough for every
+// thread once it has this many work units per thread; a thread is worth
+// using if it makes the predicted time at least PLAN_MIN_GAIN shorter;
+// stream chunk lengths tried shrink by PLAN_CHUNK_STEP; predicted times
+// closer than PLAN_TIE (relative) are a tie.
+const double PLAN_UNITS_PER_THREAD = 50;
+const double PLAN_MIN_GAIN = 0.01;
+const double PLAN_CHUNK_STEP = 0.85;
+const double PLAN_TIE = 1e-9;
+
+// PLAN_MIN_GAIN in percent, for messages
+std::string PlanGainPercent() {
+  return std::to_string((int)std::lround(PLAN_MIN_GAIN * 100));
+}
+
+} // namespace
 
 void Settings::prepare_settings() {
 
@@ -21,15 +45,6 @@ void Settings::prepare_settings() {
   app.add_option("input_file", this->in_file, "DNA FASTA input file")
       ->required(false)
       ->group("Input");
-
-  app.add_flag("-r,--read_all", this->read_all,
-               "Read entire input file into memory"
-               " (disables streaming input)")
-      ->group("Input");
-  app.add_flag("--readall", this->read_all,
-               "Read entire input file into memory"
-               " (disables streaming input)")
-      ->group("");
 
   // *************
   // Output options
@@ -50,12 +65,12 @@ void Settings::prepare_settings() {
                "Add p-values to TSV and JSON output")
       ->group("Output");
 
-  app.add_flag(
+  app.add_option(
          "--pval_loc", this->p_value_loc,
          "The exponential location used for converting scores to p-values.")
       ->group("Output");
 
-  app.add_flag("--pval_scale", this->p_value_scale,
+  app.add_option("--pval_scale", this->p_value_scale,
                "The exponential scale used for converting scores to p-values")
       ->group("Output");
 
@@ -88,13 +103,6 @@ void Settings::prepare_settings() {
       ->group("Output");
   app.add_flag("--showtrace", this->show_trace,
                "Show Viterbi trace in JSON output")
-      ->group("");
-
-  app.add_flag("--show_wid", this->show_wid,
-               "Show sequence window IDs in JSON output")
-      ->group("Output");
-  app.add_flag("--showwid", this->show_wid,
-               "Show sequence window IDs in JSON output")
       ->group("");
 
   app.add_flag("--show_logo", this->show_logo_nums,
@@ -133,29 +141,57 @@ void Settings::prepare_settings() {
   app.add_flag("--nmask", mask_with_n, "Use n masking instead of case masking")
       ->group("Masking");
 
+  app.set_version_flag("--version", ULTRA_VERSION_STRING);
+
   // *************
   // System options
   // *************
-  app.add_option("-t,--threads", this->threads, "Number of threads to use")
+  app.add_option("-t,--threads", this->threads,
+                 "Number of threads to use. Each sequence is cut into "
+                 "windows that the threads analyze in parallel and join "
+                 "where their paths meet (see --stream_stats). Lowered when "
+                 "fewer threads are predicted to be as fast for the input; "
+                 "see --force_threads")
       ->default_str("1")
       ->group("System");
 
-  app.add_option("--win_size", this->window_size,
-                 "Manually set sequence window size")
-      ->group("System");
-  app.add_option("--winsize", this->window_size)->group("");
-
-  app.add_option("--overlap", this->overlap,
-                 "Manually set sequence window overlap size")
+  app.add_flag("--force_threads", this->force_threads,
+               "Use all --threads even when fewer would be as fast for this "
+               "input (by default the count is lowered to the fewest within " +
+                   PlanGainPercent() + "% of the speed of all of them)")
       ->group("System");
 
-  app.add_option("--windows", this->windows,
-                 "Number of sequence windows to store at once")
-      ->default_val(this->windows)
+  app.add_option("--matrix_buffer", this->matrix_buffer,
+                 "Columns of the model matrix (sequence positions) each "
+                 "thread keeps in memory while the best path is still "
+                 "unsettled; inside repeats longer than that, ULTRA commits "
+                 "to the best path so far (a forced commit). A memory "
+                 "setting, not the length of the windows threads split a "
+                 "sequence into. Default: " +
+                     std::to_string(STREAM_DEFAULT_BUFFER_MINIMUMS) +
+                     " x the smallest buffer the model allows (it grows "
+                     "with -p, -i and -d), at least " +
+                     std::to_string(STREAM_DEFAULT_MIN_BUFFER) +
+                     " columns (--mem shows the value and the memory). "
+                     "Memory grows with it, speed does not. It can change "
+                     "results only at forced commits (see --stream_stats)")
+      ->group("System");
+
+  // Deprecated, ignored (parse_input warns)
+  app.add_flag("-r,--read_all,--readall", this->deprecated_read_all)
+      ->group("");
+
+  app.add_flag("--stream_stats", this->stream_stats,
+               "Print diagnostics to stderr: forced commits (where "
+               "--matrix_buffer may change results) and, with threads, the length "
+               "of the windows and how their boundaries were joined")
       ->group("System");
 
   app.add_flag("--mem", this->show_memory,
-               "Display memory requirements for current settings and exit")
+               "Print the estimated memory use of these settings and exit "
+               "(give the input file too, so that --threads is planned as "
+               "in the real run). Every run prints the same estimate to "
+               "stderr")
       ->group("System");
 
   // *************
@@ -351,7 +387,43 @@ bool Settings::parse_input(int argc, const char **argv) {
     }
     this->args += argv[i];
 
-    // Argument preprocessor
+    // Options of the overlapping windows, removed in 1.4 (otherwise the
+    // value of one would be taken for the input file)
+    {
+      static const char *const removed[] = {"--overlap", "--windows",
+                                            "--show_wid", "--showwid"};
+      std::string name(argv[i]);
+      name = name.substr(0, name.find('='));
+      for (const char *r : removed) {
+        if (name == r) {
+          fprintf(stderr,
+                  "%s was removed in ULTRA 1.4: each sequence is now "
+                  "analyzed as one continuous stream instead of overlapping "
+                  "windows. Remove %s from the command line.\n",
+                  r, r);
+          return false;
+        }
+      }
+      // Deprecated in 1.4: it changed only how the input was read, never
+      // the results, so it is ignored (see the hidden flags in
+      // prepare_settings)
+      if (name == "-r" || name == "--read_all" || name == "--readall")
+        fprintf(stderr,
+                "Warning: %s is deprecated and ignored: ULTRA 1.4 reads every "
+                "sequence as one continuous stream.\n",
+                name.c_str());
+      // Renamed in 1.4: its meaning changed, so an old value is not taken
+      if (name == "--win_size" || name == "--winsize") {
+        fprintf(stderr,
+                "%s is no longer supported: in ULTRA 1.3 it set the length of "
+                "the overlapping windows a sequence was cut into, which no "
+                "longer exist.\n",
+                name.c_str());
+        return false;
+      }
+    }
+
+    // Reject single-dash long options (-foo)
     if (strlen(argv[i]) >= 3) {
       if (argv[i][0] == '-') {
         if (isalpha(argv[i][1])) {
@@ -367,12 +439,18 @@ bool Settings::parse_input(int argc, const char **argv) {
 
   try {
     this->app.parse(argc, argv);
-  } catch (const CLI::ExtrasError &e) {
-    std::cerr << "Unrecognized flag or argument: " << e.what() << std::endl;
-    exit(0); // or any other error handling
   } catch (const CLI::CallForHelp &e) {
     std::cout << this->app.help();
-    exit(0); // or any other error handling
+    exit(0);
+  } catch (const CLI::CallForVersion &e) {
+    std::cout << e.what() << std::endl;
+    exit(0);
+  } catch (const CLI::ExtrasError &e) {
+    std::cerr << "Unrecognized flag or argument: " << e.what() << std::endl;
+    exit(1);
+  } catch (const CLI::ParseError &e) {
+    std::cerr << e.what() << std::endl;
+    exit(1);
   }
 
   if (this->cite) {
@@ -400,7 +478,7 @@ bool Settings::parse_input(int argc, const char **argv) {
   bool passed = true;
   if (this->in_file.empty() && !this->show_memory &&
       !this->run_without_reader) {
-    fprintf(stderr, "Input file required.\n");
+    fprintf(stderr, "Input file required. Run 'ultra --help' for usage.\n");
     passed = false;
   }
 
@@ -420,11 +498,6 @@ bool Settings::parse_input(int argc, const char **argv) {
       fprintf(stderr, "--show_logo is only available with --json\n");
       passed = false;
     }
-
-    if (this->show_wid) {
-      fprintf(stderr, "--show_wid is only available with --json\n");
-      passed = false;
-    }
   }
 
   if ((this->ultra_out || this->json_out || this->bed_out) &&
@@ -436,7 +509,7 @@ bool Settings::parse_input(int argc, const char **argv) {
 
   if (this->mask_file.empty() && this->mask_with_n) {
     fprintf(stderr,
-            "--maskn requires an output file path provided to --mask\n");
+            "--nmask requires an output file path provided to --mask\n");
     passed = false;
   }
 
@@ -445,41 +518,12 @@ bool Settings::parse_input(int argc, const char **argv) {
     passed = false;
   }
 
-  if (this->window_size != -1 && this->window_size < this->max_period) {
-    fprintf(stderr, "--winsize cannot be smaller than --period\n");
-    passed = false;
-  }
-
-  if (this->windows < this->threads) {
-    fprintf(stderr, "--windows must be at least as large as --threads\n");
-    passed = false;
-  }
-
-  // These used to pass and then crash, wrap or loop: a negative --win_size
-  // or --overlap (other than -1, "not set") became a huge unsigned size, and
-  // --windows is narrowed to a 32-bit int.
-  if (this->window_size < -1) {
-    fprintf(stderr, "--win_size must be at least 1\n");
-    passed = false;
-  }
-
-  if (this->overlap < -1) {
-    fprintf(stderr, "--overlap must be at least 0\n");
-    passed = false;
-  }
-
-  if (this->windows > INT_MAX) {
-    fprintf(stderr, "--windows must be at most 2147483647\n");
-    passed = false;
-  }
-
   if (this->max_period < 1) {
     fprintf(stderr, "--period must be at least 1\n");
     passed = false;
   }
 
-  // The model takes these as 32-bit ints; larger values used to wrap (to "no
-  // indels", or to a small count).
+  // The model takes these as 32-bit ints.
   if (this->max_insert > INT_MAX) {
     fprintf(stderr, "--inserts must be at most 2147483647\n");
     passed = false;
@@ -490,8 +534,20 @@ bool Settings::parse_input(int argc, const char **argv) {
     passed = false;
   }
 
-  // NaN fails no comparison, so the range checks below let it through and
-  // the model was built from NaN probabilities.
+  // The model is built with -p + 1 orders, the matrix with --matrix_buffer +
+  // 3 columns, both counted in ints.
+  if (this->max_period > (unsigned long long)INT_MAX - 1) {
+    fprintf(stderr, "--period must be at most %d\n", INT_MAX - 1);
+    passed = false;
+  }
+
+  if (this->matrix_buffer > (long long)INT_MAX - 3) {
+    fprintf(stderr, "--matrix_buffer must be at most %d\n", INT_MAX - 3);
+    passed = false;
+  }
+
+  // Every comparison with NaN is false, so the range checks below would let
+  // it through and the model would be built from NaN probabilities.
   const std::pair<const char *, double> numbers[] = {
       {"--score", this->min_score},
       {"--tune_fdr", this->tune_fdr},
@@ -538,7 +594,7 @@ bool Settings::parse_input(int argc, const char **argv) {
     }
 
     if (std::fabs(1.0 - sum) > 0.001) {
-      fprintf(stderr, "--acgt arguments must sum to 1.0 ± 0.001\n");
+      fprintf(stderr, "--acgt arguments must sum to 1.0 +/- 0.001\n");
       passed = false;
     }
   }
@@ -584,7 +640,7 @@ bool Settings::parse_input(int argc, const char **argv) {
   }
 
   if (this->split_threshold <= 0) {
-    fprintf(stderr, "--splitval must be > 0.0\n");
+    fprintf(stderr, "--split_threshold must be > 0.0\n");
     passed = false;
   }
 
@@ -608,7 +664,7 @@ bool Settings::parse_input(int argc, const char **argv) {
       (this->tune_medium || this->tune_large)) {
     fprintf(
         stderr,
-        "Cannot use both --tune_file and (--tune_small or --tune_large).\n");
+        "Cannot use both --tune_file and (--tune_medium or --tune_large).\n");
     passed = false;
   }
 
@@ -637,17 +693,14 @@ bool Settings::parse_input(int argc, const char **argv) {
 
 bool Settings::parse_multi_input(int argc, const char **argv,
                                  std::string arg_str) {
-  // Create combined arguments
   int new_argc;
   char **new_argv;
   string_to_args(arg_str, new_argc, new_argv);
   auto pair = combine_args(argc, argv, new_argc, new_argv);
   auto combined_argc = pair.first;
   auto combined_argv = pair.second;
-  // Parse the combined arguments
   bool result = parse_input(combined_argc, (const char **)combined_argv);
 
-  // Free the argument memory
   for (int i = 0; i < new_argc; ++i) {
     delete[] new_argv[i];
   }
@@ -661,39 +714,292 @@ bool Settings::parse_multi_input(int argc, const char **argv,
   return result;
 }
 
-int Settings::calculate_num_states() {
-  int num_of_states = 0;
+unsigned long long Settings::stream_min_buffer() const {
+  return StreamMinBuffer((long long)this->max_period,
+                         (long long)this->max_insert,
+                         (long long)this->max_delete);
+}
 
-  // Calculate the number of cells needed
-  for (int i = 0; i < this->max_period; ++i) {
-    ++num_of_states;
+// STREAM_DEFAULT_BUFFER_MINIMUMS times the smallest buffer these -p, -i
+// and -d allow, or STREAM_DEFAULT_MIN_BUFFER columns if that is more; `why`
+// (if given) says which.
+long long Settings::default_matrix_buffer(BufferLimit *why) const {
+  long long buffer =
+      (long long)(STREAM_DEFAULT_BUFFER_MINIMUMS * this->stream_min_buffer());
+  BufferLimit reason = BufferLimit::Minimum;
+  if (buffer < STREAM_DEFAULT_MIN_BUFFER) {
+    buffer = STREAM_DEFAULT_MIN_BUFFER;
+    reason = BufferLimit::Floor;
+  }
+  if (why)
+    *why = reason;
+  return buffer;
+}
 
-    if (i <= this->max_insert) {
-      if (i > 1) {
-        num_of_states += i - 1;
+double Settings::matrix_bytes_per_column() const {
+  double bytes =
+      (double)(this->max_period + 1) * (sizeof(float) + sizeof(int));
+  if (UsesBlockedKernel(this->max_insert, this->max_delete))
+    bytes += (double)POSITION_EMISSION_ARRAYS * sizeof(float);
+  return bytes;
+}
+
+namespace {
+
+// The number of symbols of each sequence of a FASTA file, counted as
+// SequenceWindow::ReadLine counts them (alphanumeric characters, '>' and ';'
+// lines skipped), up to about limit symbols in all (truncated is then set).
+// Empty when the file cannot be read.
+std::vector<unsigned long long> SequenceLengths(const std::string &path,
+                                                double limit, bool &truncated) {
+  std::vector<unsigned long long> lengths;
+  truncated = false;
+  FILE *f = fopen(path.c_str(), "rb");
+  if (f == nullptr)
+    return lengths;
+  // /dev/stdin (or /dev/fd/N) redirected from a file passes the S_ISREG
+  // check but shares its offset with the descriptor the reader uses later:
+  // put it back where it was.
+  const off_t start = ftello(f);
+  std::vector<char> buf(1 << 20);
+  bool lineStart = true, skipLine = false;
+  double total = 0;
+  size_t got;
+  while ((got = fread(buf.data(), 1, buf.size(), f)) > 0) {
+    for (size_t i = 0; i < got; ++i) {
+      char c = buf[i];
+      if (c == '\n') {
+        lineStart = true;
+        skipLine = false;
+        continue;
+      }
+      if (lineStart) {
+        lineStart = false;
+        if (c == '>') {
+          lengths.push_back(0);
+          skipLine = true;
+          continue;
+        }
+        if (c == ';') {
+          skipLine = true;
+          continue;
+        }
+      }
+      if (!skipLine && isalnum((unsigned char)c)) {
+        if (lengths.empty())
+          lengths.push_back(0);
+        ++lengths.back();
+        ++total;
       }
     }
-
-    else {
-      num_of_states += this->max_insert;
+    if (total >= limit) {
+      truncated = true;
+      break;
     }
+  }
+  if (start >= 0)
+    fseeko(f, start, SEEK_SET);
+  fclose(f);
+  return lengths;
+}
 
-    if (i <= this->max_delete) {
-      if (i > 1) {
-        num_of_states += i - 1;
+// The time (in model cells) for workers to take the units, in order, each
+// to the first free one, as StreamScheduler hands out chunks.
+double Makespan(const std::vector<double> &units, size_t workers) {
+  std::priority_queue<double, std::vector<double>, std::greater<double>> free;
+  for (size_t w = 0; w < workers; ++w)
+    free.push(0.0);
+  double end = 0;
+  for (double u : units) {
+    double t = free.top() + u;
+    free.pop();
+    free.push(t);
+    end = std::max(end, t);
+  }
+  return end;
+}
+
+// What plan_threads models of a run.
+struct RunModel {
+  std::vector<unsigned long long> lengths;
+  double cells = 0;       // per column
+  double extension = 0;   // columns a chunk boundary costs twice
+  double mostChunk = 0;   // longest chunk
+  double fewestChunk = 0; // shortest chunk
+
+  // The work units (in cells) with t threads and chunks of chunk symbols.
+  void Units(size_t t, double chunk, std::vector<double> &out) const {
+    out.clear();
+    for (unsigned long long len : lengths) {
+      if (len == 0)
+        continue;
+      double l = (double)len;
+      if (t == 1) {
+        out.push_back(l * cells);
+      } else {
+        for (double at = 0; at < l; at += chunk)
+          out.push_back(
+              (std::min(chunk, l - at) + (at + chunk < l ? extension : 0)) *
+              cells);
       }
-    }
-
-    else {
-      num_of_states += this->max_delete;
     }
   }
 
-  if (this->read_all) {
-    this->windows = -1;
+  // The predicted time with t threads, and in chunk the stream chunk
+  // length that gives it: the fastest from mostChunk down (the longest on a
+  // tie), trading the extensions of short chunks against the threads left
+  // idle at the end by long ones.
+  double Time(size_t t, double &chunk, std::vector<double> &scratch) const {
+    chunk = mostChunk;
+    if (t == 1) {
+      Units(t, chunk, scratch);
+      return Makespan(scratch, t);
+    }
+    double best = -1;
+    for (double c = mostChunk; c >= fewestChunk; c *= PLAN_CHUNK_STEP) {
+      Units(t, c, scratch);
+      double time = Makespan(scratch, t);
+      if (best < 0 || time < best * (1 - PLAN_TIE)) {
+        best = time;
+        chunk = c;
+      }
+      if ((double)scratch.size() >= PLAN_UNITS_PER_THREAD * (double)t)
+        break; // shorter chunks only add extensions
+    }
+    return best;
+  }
+};
+
+} // namespace
+
+double Settings::model_cells() const {
+  // As UMatrix::CreateMatrix counts them: the background row (order 0) and,
+  // for each order 1..max_period, its match cell and min(order - 1, -i)
+  // insertion and min(order - 1, -d) deletion cells
+  double cells = 0;
+  for (unsigned long long i = 0; i <= this->max_period; ++i) {
+    cells += 1;
+    cells += i <= this->max_insert ? (i > 1 ? i - 1 : 0) : this->max_insert;
+    cells += i <= this->max_delete ? (i > 1 ? i - 1 : 0) : this->max_delete;
+  }
+  return cells;
+}
+
+unsigned long Settings::stream_read_window() const {
+  unsigned long buffer = (unsigned long)this->matrix_buffer;
+  if (this->threads <= 1)
+    return buffer;
+  unsigned long fine = STREAM_READ_WINDOW;
+  if (this->stream_chunk > 0)
+    fine = std::max<unsigned long>(
+        STREAM_MIN_READ_WINDOW,
+        (unsigned long)(this->stream_chunk / STREAM_WINDOWS_PER_CHUNK));
+  return std::min(buffer, std::min(fine, STREAM_READ_WINDOW));
+}
+
+unsigned long long Settings::stream_chunk_windows() const {
+  double read = (double)this->stream_read_window();
+  double chunk = (double)this->stream_chunk;
+  if (chunk <= 0) // not planned: about STREAM_CHUNK_CELLS of work
+    chunk = std::floor(STREAM_CHUNK_CELLS / this->model_cells() / read) * read;
+  return std::max(STREAM_MIN_CHUNK_WINDOWS,
+                  (unsigned long long)std::ceil(chunk / read));
+}
+
+size_t Settings::stream_horizon_chunks(size_t threads) {
+  // Each stream's own chunk and the next one, which it goes on into to
+  // stitch, and the chunk being read
+  return 2 * threads + 1;
+}
+
+long long Settings::stream_pool_windows() const {
+  // One stream: the window it is fed and the one read meanwhile. With
+  // threads: the chunks of the read horizon past the first one a stream
+  // reads, that one, and a free chunk's worth so that a stream going on into
+  // the next chunk always gets its windows (see StreamScheduler::Plan).
+  if (this->threads <= 1)
+    return 2;
+  long long chunk = (long long)stream_chunk_windows();
+  return (long long)(stream_horizon_chunks((size_t)this->threads) + 2) *
+         chunk;
+}
+
+bool Settings::plan_threads() {
+  this->threads_requested = this->threads;
+  if (this->threads <= 1 || this->in_file.empty())
+    return false;
+  // Only a file can be read twice: a pipe would be used up here.
+  struct stat st;
+  if (stat(this->in_file.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+    return false;
+
+  RunModel model;
+  model.cells = this->model_cells();
+  const long long p = (long long)this->max_period;
+  // A boundary costs at least the next chunk's warm-up and one check step
+  // (see StreamScheduler); inside long repeats more, depending on the
+  // sequence.
+  model.extension =
+      (double)StreamColdStart(p, (long long)this->max_insert,
+                              (long long)this->max_delete) +
+      (double)StreamKeepColumns(p, (long long)this->max_insert,
+                                (long long)this->max_delete);
+  // At most about STREAM_CHUNK_CELLS (2.2 Mb at -p 100), so that a repeat
+  // across a boundary costs a few seconds at most; at least
+  // STREAM_MIN_CHUNK_WINDOWS of the smallest read windows.
+  model.fewestChunk =
+      (double)STREAM_MIN_CHUNK_WINDOWS * (double)STREAM_MIN_READ_WINDOW;
+  model.mostChunk =
+      std::max(model.fewestChunk, STREAM_CHUNK_CELLS / model.cells);
+
+  // A longer input keeps every thread busy anyway; it is not read further.
+  const size_t asked = (size_t)this->threads;
+  const double unit = model.mostChunk;
+  bool truncated = false;
+  model.lengths = SequenceLengths(
+      this->in_file, PLAN_UNITS_PER_THREAD * (double)asked * unit, truncated);
+  if (model.lengths.empty() || truncated)
+    return false;
+  // Every chunk length up to the longest sequence is considered: with the
+  // input known (it is short enough to have been read), one chunk per
+  // thread may be best.
+  double longest = 0;
+  for (unsigned long long len : model.lengths) {
+    model.mostChunk = std::max(model.mostChunk, (double)len);
+    longest = std::max(longest, (double)len);
   }
 
-  return num_of_states;
+  std::vector<double> scratch;
+  std::vector<double> time(asked + 1, 0.0), chunk(asked + 1, 0.0);
+  double best = -1;
+  for (size_t t = 1; t <= asked; ++t) {
+    time[t] = model.Time(t, chunk[t], scratch);
+    if (best < 0 || time[t] < best)
+      best = time[t];
+  }
+  // The fewest threads within PLAN_MIN_GAIN of the fastest.
+  size_t use = asked;
+  for (size_t t = 1; t <= asked; ++t) {
+    if (time[t] <= (1 + PLAN_MIN_GAIN) * best) {
+      use = t;
+      break;
+    }
+  }
+  // A chunk longer than the longest sequence splits nothing (the same
+  // units), but the reader keeps several chunks of windows: at a small -p
+  // the longest chunk tried is gigabases.
+  this->stream_chunk = (unsigned long long)std::min(
+      chunk[this->force_threads ? asked : use],
+      std::max(longest, model.fewestChunk));
+  if (use >= asked || this->force_threads)
+    return false;
+  fprintf(stderr,
+          "Warning: -t %zu lowered to %zu: from the sequence lengths, more "
+          "threads are predicted to make this run less than %s%% faster. "
+          "Use --force_threads to keep %zu.\n",
+          asked, use, PlanGainPercent().c_str(), asked);
+  this->threads = (int)use;
+  return true;
 }
 
 void Settings::assign_settings() {
@@ -701,56 +1007,26 @@ void Settings::assign_settings() {
     this->produce_mask = true;
   }
 
-  // Assign default system setting parameters
-
-  if (this->overlap == -1) {
-    this->overlap = this->max_period;
-  }
-
-  if (this->window_size == -1) {
-    int num_states = this->calculate_num_states();
-    unsigned long period_memory = num_states * this->max_period;
-
-    // itty bitty models use ~40 mb per thread
-    if (period_memory <= 1000) {
-      this->window_size = 10000 * this->max_period;
+  const bool default_buffer = this->matrix_buffer == -1;
+  if (default_buffer)
+    this->matrix_buffer = this->default_matrix_buffer(nullptr);
+  {
+    unsigned long long need = this->stream_min_buffer();
+    if (this->matrix_buffer < (long long)need) {
+      if (!default_buffer)
+        fprintf(stderr,
+                "Warning: --matrix_buffer %lld raised to %llu, the smallest "
+                "these -p, -i and -d allow\n",
+                this->matrix_buffer, need);
+      this->matrix_buffer = (long long)need;
     }
-
-    // tiny models use 80 mb per thread
-    else if (period_memory <= 10000) {
-      this->window_size = 2000 * this->max_period;
+    if (this->matrix_buffer > (long long)INT_MAX - 3) {
+      fprintf(stderr,
+              "Error: --period %llu needs a matrix buffer of %lld columns, "
+              "more than the at most %d supported\n",
+              this->max_period, this->matrix_buffer, INT_MAX - 3);
+      exit(1);
     }
-
-    // Small models use less than 160 mb per thread
-    else if (period_memory <= 200000) {
-      this->window_size = 1000 * this->max_period;
-    }
-
-    // medium models use less than 1 GB per thread
-    else if (period_memory <= 2000000) {
-      this->window_size = 500 * this->max_period;
-    }
-
-    // medium models use less than 1 GB per thread
-    else if (period_memory <= 20000000) {
-      this->window_size = 100 * this->max_period;
-    }
-
-    else if (period_memory <= 50000000) {
-      this->window_size = 50 * this->max_period;
-    }
-
-    // Large models use less than 4 GB per thread
-    else {
-      this->window_size = 25 * this->max_period;
-    }
-  }
-
-  // calculate_num_states makes read_all read the whole file (windows = -1),
-  // but it runs only without --win_size, so with one the input was streamed
-  // after all.
-  if (this->read_all) {
-    this->windows = -1;
   }
 
   this->a_freq = this->at / 2.0;
@@ -775,41 +1051,76 @@ void Settings::assign_settings() {
   }
 }
 
-void Settings::print_memory_usage() {
+namespace {
+std::string SizeText(double bytes) {
+  char buf[32];
+  if (bytes >= 1024.0 * 1024 * 1024)
+    snprintf(buf, sizeof(buf), "%.2f GB", bytes / (1024.0 * 1024 * 1024));
+  else if (bytes < 1024.0 * 1024)
+    snprintf(buf, sizeof(buf), "%.0f KB", bytes / 1024.0);
+  else
+    snprintf(buf, sizeof(buf), "%.1f MB", bytes / (1024.0 * 1024));
+  return buf;
+}
+} // namespace
 
-  int num_states = this->calculate_num_states();
-  unsigned long long total_window =
-      (unsigned long long)(this->window_size + (2 * this->overlap));
-  // History scores and traceback entries for every column, plus every state
-  // of the previous and the current column
-  unsigned long long dp_size = (this->max_period + 1) * total_window * 2 +
-                               (unsigned long long)num_states * 2;
-  // The blocked steady-state kernel also keeps emission scores by window
-  // position
-  if (UsesBlockedKernel(this->max_insert, this->max_delete))
-    dp_size += POSITION_EMISSION_ARRAYS * total_window;
-  printf("----------------------------\n");
-  printf("Maximum repeat period: %llu\n", this->max_period);
-  printf("Number of model states: %i\n", num_states);
-  printf("Total sequence window size: %lli\n",
-         (this->window_size + 2 * this->overlap));
-  printf("DP matrix cells: %llu\n", dp_size);
-  printf("Threads: %i\n", this->threads);
-  dp_size *= (unsigned long long)this->threads;
-  dp_size *= 4;
-  printf("Sequence window queue length: %llu\n", this->windows);
-  dp_size += (this->window_size + (2 * this->overlap)) * this->windows;
-  float gb_size = (float)dp_size / (1024.0 * 1024.0 * 1024.0);
-  if (gb_size > 0.09) {
-    printf("Total size: %.2f GB (%llu bytes)\n", gb_size, dp_size);
-  } else {
-    printf("Total size: (%llu bytes)\n", dp_size);
+void Settings::print_memory_usage(FILE *out) {
+  const double threads = (double)this->threads;
+  const double columns = (double)this->matrix_buffer;
+  const double perColumn = this->matrix_bytes_per_column();
+  // The kept columns, and every state of the previous and current column
+  const double matrix =
+      columns * perColumn + 2.0 * this->model_cells() * sizeof(float);
+  // The reader's windows
+  const double input =
+      (double)this->stream_read_window() *
+      (double)std::max<long long>(1, this->stream_pool_windows());
+  const double estimate = matrix * threads + input;
+  // The paths kept inside long arrays with little variation
+  const double kept = StreamSegmentBudget((double)(this->max_period + 1) *
+                                          columns *
+                                          (sizeof(float) + sizeof(int)));
+
+  BufferLimit why;
+  std::string reason = "set with --matrix_buffer";
+  if (this->default_matrix_buffer(&why) == this->matrix_buffer) {
+    switch (why) {
+    case BufferLimit::Minimum:
+      reason = "default: " + std::to_string(STREAM_DEFAULT_BUFFER_MINIMUMS) +
+               " x the smallest the model allows, " +
+               std::to_string(this->stream_min_buffer());
+      break;
+    case BufferLimit::Floor:
+      reason = "default: at least " +
+               std::to_string(STREAM_DEFAULT_MIN_BUFFER) + " columns";
+      break;
+    }
   }
-  printf("----------------------------\n");
 
-  printf("*Actual memory usage will be slightly greater due to "
-         "output repeat queue and repeat split matrices\n");
-  printf("============================\n");
+  fprintf(out, "----------------------------\n");
+  fprintf(out, "Model: periods up to %llu, %.0f states\n", this->max_period,
+          this->model_cells());
+  fprintf(out, "Threads: %i\n", this->threads);
+  fprintf(out, "Matrix buffer: %lld columns (%s)\n", this->matrix_buffer,
+          reason.c_str());
+  fprintf(out, "Matrix per thread: %s (%.0f bytes per column)\n",
+          SizeText(matrix).c_str(), perColumn);
+  fprintf(out, "Paths kept per thread inside satellite arrays: up to %s\n",
+          SizeText(kept).c_str());
+  fprintf(out, "Estimated memory: %s to %s\n", SizeText(estimate).c_str(),
+          SizeText(estimate + kept * threads).c_str());
+  fprintf(out, "----------------------------\n");
+  fprintf(out, "*Most sequence needs about the low end (plus some MB for the "
+               "program); long satellite arrays can take up to the high "
+               "end\n");
+  fprintf(out, "*Results can depend on the matrix buffer only inside repeats "
+               "longer than about the buffer (forced commits, counted by "
+               "--stream_stats); a larger buffer uses more memory, not more "
+               "time\n");
+  if (this->in_file.empty() && this->threads > 1)
+    fprintf(out, "*Give the input file too, so that --threads is planned as "
+                 "in the real run\n");
+  fprintf(out, "============================\n");
 }
 
 // `s` as the contents of a JSON string: '"', '\\' and control characters
@@ -847,7 +1158,6 @@ std::string json_escape(const std::string &s) {
   return out;
 }
 
-// This could be done in less code with templates. Yikcy wicky yucky wucky.
 std::string json_var(std::string name, std::string value) {
   return "\"" + name + "\": " + "\"" + json_escape(value) + "\",\n";
 }
@@ -883,7 +1193,6 @@ std::string Settings::json_string() {
   JSONMACRO(args);
 
   JSONMACRO(in_file);
-  JSONMACRO(read_all);
 
   JSONMACRO(out_file);
   JSONMACRO(pval);
@@ -898,7 +1207,6 @@ std::string Settings::json_string() {
   JSONMACRO(show_seq);
   JSONMACRO(show_deltas);
   JSONMACRO(show_trace);
-  JSONMACRO(show_wid);
   JSONMACRO(show_logo_nums);
   JSONMACRO(suppress_out);
 
@@ -907,9 +1215,10 @@ std::string Settings::json_string() {
   JSONMACRO(mask_with_n);
 
   JSONMACRO(threads);
-  JSONMACRO(window_size);
-  JSONMACRO(overlap);
-  JSONMACRO(windows);
+  JSONMACRO(force_threads);
+  JSONMACRO(threads_requested);
+  JSONMACRO(matrix_buffer);
+  JSONMACRO(stream_stats);
 
   JSONMACRO(min_score);
   JSONMACRO(min_length);
@@ -1026,18 +1335,15 @@ std::vector<std::string> tune_settings_for_path(std::string path) {
   std::vector<std::string> settings;
   std::ifstream file(path);
 
-  // Check if the file is opened successfully
   if (!file.is_open()) {
-    // Handle the error, for example, by logging or throwing an exception
     std::cerr << "Failed to open settings file: " << path << std::endl;
-    exit(0);
+    exit(1);
   }
 
   std::string line;
   int line_num = 0;
   while (std::getline(file, line)) {
-    ++line_num; // we 1 index line numbers
-    // Check if the line is not empty
+    ++line_num; // 1-based, for messages
     if (!line.empty()) {
       int argc;
       char **argv;
@@ -1047,7 +1353,7 @@ std::vector<std::string> tune_settings_for_path(std::string path) {
       if (!test_settings->parse_input(argc, (const char **)argv)) {
         std::cerr << "Invalid arguments on line " << line_num
                   << " in tune file. \"" << line << "\"" << std::endl;
-        exit(0);
+        exit(1);
       }
 
       for (int i = 0; i < argc; ++i) {
@@ -1069,24 +1375,19 @@ void string_to_args(const std::string &str, int &argc, char **&argv) {
   std::vector<std::string> tokens;
   std::string token;
 
-  // Tokenize the string
   while (iss >> token) {
     tokens.push_back(token);
   }
 
-  // Set argc
   argc = tokens.size();
 
-  // Allocate argv
   argv = new char *[argc + 1];
 
-  // Copy tokens to argv
   for (int i = 0; i < argc; ++i) {
     argv[i] = new char[tokens[i].length() + 1];
     std::strcpy(argv[i], tokens[i].c_str());
   }
 
-  // Null-terminate argv
   argv[argc] = nullptr;
 }
 

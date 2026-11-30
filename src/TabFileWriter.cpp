@@ -41,7 +41,8 @@ void TabFileWriter::InitializeWriter(Ultra *ultra, FILE *out_f) {
 
 void TabFileWriter::WriteRepeat(RepeatRegion *repeat) {
 
-  // We need a better behavior here - check with Travis
+  // The name ends at its first character outside [A-Za-z0-9-_.:*#]
+  // (TODO: decide how to handle such names)
   std::string name = repeat->sequenceName;
   for (int i = 0; i < name.size(); ++i) {
     if ((name[i] >= 'a' && name[i] <= 'z') ||
@@ -56,13 +57,9 @@ void TabFileWriter::WriteRepeat(RepeatRegion *repeat) {
       name = name.substr(0, i);
       break;
     }
-
-    /* else {
-       name[i] = '_';
-     }*/
   }
 
-  // Columns 1 (name) 2 (start) 3 (end) 4 (score)
+  // Columns: name, start, end, period, score
   fprintf(out, "%s\t%lu\t%lu\t%i\t%f", name.c_str(), repeat->sequenceStart,
           repeat->sequenceStart + repeat->repeatLength, repeat->repeatPeriod,
           repeat->regionScore);
@@ -70,7 +67,7 @@ void TabFileWriter::WriteRepeat(RepeatRegion *repeat) {
     fprintf(out, ",%g", owner->PvalForScore(repeat->regionScore));
   }
 
-  // We need to decide what to do with the overall sequence
+  // The consensus ("." when not shown)
   std::string rep_con = ".";
   if (owner->settings->max_consensus_period >= 0) {
     if (owner->settings->max_consensus_period >= repeat->repeatPeriod &&

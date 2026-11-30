@@ -3,29 +3,51 @@
 #include "ultra.hpp"
 #include <new> // for std::bad_alloc
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 int main_wrapper(int argc, const char *argv[]) {
-  // Prepare settings
   Settings *settings = new Settings();
   settings->prepare_settings();
   if (!settings->parse_input(argc, argv)) {
-    exit(0);
+    exit(1);
   }
 
   settings->assign_settings();
-  settings->print_memory_usage();
+  // Before anything is printed or written (access does not open it, which
+  // could upset a pipe's writer)
+  if (!settings->show_memory && !settings->in_file.empty()) {
+    struct stat st;
+    if (access(settings->in_file.c_str(), R_OK) != 0 ||
+        (stat(settings->in_file.c_str(), &st) == 0 && S_ISDIR(st.st_mode))) {
+      fprintf(stderr, "Unable to open file: %s\n", settings->in_file.c_str());
+      exit(1);
+    }
+  }
+  // Opened before the analysis, so that a bad mask path fails at once
+  FILE *maskOut = nullptr;
+  if (!settings->show_memory && settings->produce_mask) {
+    maskOut = fopen(settings->mask_file.c_str(), "w");
+    if (maskOut == nullptr) {
+      fprintf(stderr, "Unable to open mask file %s\n",
+              settings->mask_file.c_str());
+      exit(1);
+    }
+  }
+  if (!settings->tune)
+    settings->plan_threads();
+  settings->print_memory_usage(settings->show_memory ? stdout : stderr);
   if (settings->show_memory) {
     exit(0);
   }
 
-  // Tuning stuff.
+  // Tuning
   std::vector<unsigned long long> coverage;
   std::vector<unsigned long long> shuffled_coverage;
   std::vector<std::string> param_strings;
   unsigned long long seq_length = 0;
   if (settings->tune) {
 
-    // Get the parameters we are going to run with
     if (settings->tune_param_path.empty()) {
       if (settings->tune_medium)
         param_strings = medium_tune_settings();
@@ -52,7 +74,7 @@ int main_wrapper(int argc, const char *argv[]) {
       search_setting.prepare_settings();
       search_setting.set_multi_option();
       if (!search_setting.parse_multi_input(argc, argv, arg_string)) {
-        exit(0);
+        exit(1);
       }
       search_setting.assign_settings();
 
@@ -125,7 +147,7 @@ int main_wrapper(int argc, const char *argv[]) {
       settings->set_multi_option();
       if (!settings->parse_multi_input(argc, argv,
                                        param_strings[best_coverage_index])) {
-        exit(0);
+        exit(1);
       }
       settings->assign_settings();
     } else {
@@ -138,27 +160,24 @@ int main_wrapper(int argc, const char *argv[]) {
     }
   }
 
-  // Perform the actual run
   auto ultra = new Ultra(settings);
   ultra->AnalyzeFile();
   ultra->OutputRepeats(true);
   unsigned long long true_coverage = ultra->Coverage();
   unsigned long long shuff_coverage = 0;
-  // Check to see if we are making a masked file
-  if (settings->produce_mask) {
-    FILE *f = fopen(settings->mask_file.c_str(), "w");
-    if (f == nullptr) {
-      fprintf(stderr, "Unable to open mask file %s\n",
-              settings->mask_file.c_str());
-      exit(-1);
-    }
-    OutputMaskedFASTA(settings->in_file, f, ultra->masks_for_seq,
+  if (maskOut != nullptr) {
+    OutputMaskedFASTA(settings->in_file, maskOut, ultra->masks_for_seq,
                       settings->mask_with_n);
-    fclose(f);
+    fclose(maskOut);
   }
+  if (ultra->reader->fastaReader->total_seq_length == 0)
+    fprintf(stderr, "Warning: no sequence found in %s\n",
+            settings->in_file.c_str());
   if (!settings->disable_summary) {
     seq_length = ultra->reader->fastaReader->total_seq_length;
-    double coverage_ratio = (double)true_coverage / (double)seq_length;
+    // (0, not nan, for an input without sequence)
+    double coverage_ratio =
+        seq_length > 0 ? (double)true_coverage / (double)seq_length : 0.0;
     printf("----------------------------\n");
     printf("Annotation Coverage: %.4f (%llu / %llu)\n", coverage_ratio, true_coverage, seq_length);
   }
@@ -179,8 +198,13 @@ int main_wrapper(int argc, const char *argv[]) {
     ultra->AnalyzeFile();
     ultra->OutputRepeats(true);
     shuff_coverage = ultra->Coverage();
-    float fdr = (float)shuff_coverage / (float)true_coverage;
-    printf("Estimated false discovery rate: %g\n", fdr);
+    if (true_coverage == 0) {
+      printf("Estimated false discovery rate: undefined (no repeats "
+             "found)\n");
+    } else {
+      float fdr = (float)shuff_coverage / (float)true_coverage;
+      printf("Estimated false discovery rate: %g\n", fdr);
+    }
   }
 
   return 0;
@@ -192,19 +216,16 @@ int main(int argc, const char *argv[]) {
     int r = main_wrapper(argc, argv);
     return r;
   } catch (const std::bad_alloc &e) {
-    // This block is executed if memory allocation fails
-    free(reserve_memory); // May be necessary in order to print
+    free(reserve_memory); // room to print the messages below
     std::cerr << "Memory allocation failed: " << e.what() << std::endl;
     std::cerr << "Your model may be too large to fit in memory" << std::endl;
     std::cerr << "Try running: ultra --mem <your arguments> to see expected "
                  "memory usage"
               << std::endl;
   } catch (const std::exception &e) {
-    // This block is executed for any other standard exceptions
     std::cerr << "Standard exception caught: " << e.what() << std::endl;
   } catch (...) {
-    // This block catches any other non-standard exceptions
     std::cerr << "Unknown exception caught!" << std::endl;
   }
-  return -1;
+  return 1;
 }

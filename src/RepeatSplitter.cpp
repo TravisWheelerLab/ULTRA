@@ -266,7 +266,6 @@ std::vector<float> *SplitWindow::RegionScores(RepeatRegion *r, int windowSize) {
   }
   scores->push_back(score_func());
 
-  // exit(0);
 
   for (int i = length; i < r->sequence.size() - length; ++i) {
     MoveWindowForward(r);
@@ -287,42 +286,32 @@ std::vector<int> *SplitWindow::SplitsForRegion(RepeatRegion *r, int window_size,
   int split_pos = -1;
   float split_val = threshold;
 
-  // printf("Filling window\n");
   FillWindow(r, window_size);
 
   float score = score_func();
 
-  // printf("Splitting region %i %f\n", window_size, threshold);
 
   if (score > split_val) {
     split_val = score;
     split_pos = place + length;
   }
 
-  // printf("Moving window forward\n");
   for (int i = 0; i < r->sequence.size() - length - length; ++i) {
-    // printf("%i %i %i\n", i, place, length);
     MoveWindowForward(r);
     score = score_func();
-    // printf("%i %f: ", place + length, score, threshold);
     if (score > split_val) {
-      //   printf("split");
       split_val = score;
       split_pos = place + length;
     }
 
     else if (split_pos >= 0 && place - split_pos > 0) {
-      // printf(" final %i", split_pos);
       splits->push_back(split_pos);
       split_pos = -1;
       split_val = threshold;
     }
-    //  printf("\n");
   }
-  // printf("finishing\n");
 
   if (split_pos >= 0) {
-    // printf("split terminal\n");
     splits->push_back(split_pos);
     split_pos = -1;
     split_val = threshold;

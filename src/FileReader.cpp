@@ -6,29 +6,14 @@
 #include "FileReader.hpp"
 
 FileReader::FileReader(std::string FASTAFilePath, int mWindows,
-                       unsigned long mSeqLength, unsigned long mOverlapLength,
-                       bool mthread) {
+                       unsigned long mSeqLength, bool mthread) {
   maxWindows = mWindows;
   maxSeqLength = mSeqLength;
-  maxOverlapLength = mOverlapLength;
   multithread = mthread;
   format = FASTA;
 
-  fastaReader = new FASTAReader(FASTAFilePath, maxWindows, maxSeqLength,
-                                maxOverlapLength);
+  fastaReader = new FASTAReader(FASTAFilePath, maxWindows, maxSeqLength);
   fastaReader->multithread = multithread;
-}
-
-FileReader::FileReader(std::string JSONFilePath, unsigned long mSeqLength,
-                       unsigned long mOverlapLength, bool mthread) {
-
-  maxSeqLength = mSeqLength;
-  maxOverlapLength = mOverlapLength;
-  multithread = mthread;
-
-  format = JSON;
-  fprintf(stderr, "JSON input no longer allowed.\n");
-  exit(-1);
 }
 
 FileReader::~FileReader() {
@@ -43,8 +28,8 @@ SequenceWindow *FileReader::GetReadyWindow() {
     return fastaReader->GetReadyWindow();
 
   else {
-    fprintf(stderr, "SequenceWindow Error, invalid format type\n");
-    exit(-1);
+    fprintf(stderr, "Error: invalid input format type\n");
+    exit(1);
   }
 
   return NULL;

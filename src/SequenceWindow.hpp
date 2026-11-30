@@ -13,45 +13,29 @@
 
 class SequenceWindow {
 public:
-  unsigned long windowID; // A unique number assigned to this window
   unsigned long seqID;    // A unique number representing the whole sequence
   unsigned long readID;   // A unique number representing this particular read
 
   std::string sequenceName;
 
   unsigned long start; // where the window starts in the sequence
-  unsigned long end;   // Where the window ends in the sequence
 
-  // We don't actually need seq (which will always be pointing to overlapSeq)
-  // but it makes things a little bit simpler to keep track of stuff
+  symbol *seq; // The sequence of the window
 
-  symbol *seqMem;     // The actual sequence memory
-  symbol *overlapSeq; // where in seqMem the overlap begins
-  symbol *newSeq; // Where in seqMem the nonoverlap bit of the sequence begins
-  symbol *seq;    // The beginning of the entire sequence
+  unsigned long length; // How many nucleotides are in this window
 
-  unsigned long length;  // How many nucleotides are in this window
-  unsigned long overlap; // The length of sequence shared with (this->seqID - 1)
-
-  unsigned long symbolCounts[27];
-  double symbolFreqs[27];
-
-  unsigned long maxLength;  // The largest length of sequence we can store
-  unsigned long maxOverlap; // The largest amount of overlap we can store
+  unsigned long maxLength; // The largest length of sequence we can store
 
   void PrepareWindow(std::string seqName, unsigned long seqID,
-                     unsigned long start, unsigned long overlap);
+                     unsigned long start);
 
-  // ReadLine() returns how much of line was read
-  // and will returns -1 if the line is a new sequence
+  // Reads line from place into the window. Returns where it stopped when the
+  // window is full, READ_ALL when the line is used up (or is a ';' comment)
+  // and -1 when it is a '>' header.
   long long ReadLine(std::string line, long long place,
                      unsigned long long &total_seq_length);
-  void CopyOverlap(symbol *b);
-  void CalculateSymbolFrequencies();
 
-  // bool operator<(const SequenceWindow& rhs);
-
-  SequenceWindow(unsigned long maxLength, unsigned long maxOverlap);
+  explicit SequenceWindow(unsigned long maxLength);
   ~SequenceWindow();
 };
 
