@@ -5,7 +5,37 @@
 #ifndef ULTRA_CLI_HPP
 #define ULTRA_CLI_HPP
 
-#define ULTRA_VERSION_STRING "1.3.1"
+#define ULTRA_VERSION_STRING "1.4.0"
+
+// The default --matrix_buffer (the matrix columns a SequenceStream keeps):
+// STREAM_DEFAULT_BUFFER_MINIMUMS times the smallest buffer -p, -i and -d
+// allow (StreamMinBuffer), and at least STREAM_DEFAULT_MIN_BUFFER columns.
+// - It changes results only through forced commits. With cuts inside
+//   indels (SequenceStream case 2) the smallest buffer left none on 383 Mb
+//   of human chromosomes at -p 100, chrX at -p 500 and two centromeric
+//   arrays at -p 1000; only synthetic runs where more than MAX_CANDIDATES
+//   alignments stay alive (a 16 kb poly-A) still force commits.
+// - Each commit has a fixed cost: at the smallest buffer runs took 2.5%
+//   (-p 100) to 6% (-p 1000) longer than at 4 times it, at twice it 0.5%.
+// - Below about -p 400 a column costs little (under 64 MB per thread for
+//   STREAM_DEFAULT_MIN_BUFFER of them): the floor gives such runs more room
+//   (at -p 100 the poly-A above forces no commit with it). More columns did
+//   not make small -p faster (-p 10: 131072 columns as fast as 20000).
+const unsigned long long STREAM_DEFAULT_BUFFER_MINIMUMS = 2;
+const long long STREAM_DEFAULT_MIN_BUFFER = 20000;
+
+// With threads (see StreamScheduler): the reader's windows are at most
+// STREAM_READ_WINDOW symbols (at least STREAM_MIN_READ_WINDOW), and a chunk
+// is about STREAM_WINDOWS_PER_CHUNK of them, so that chunk lengths can be
+// chosen finely, and at least STREAM_MIN_CHUNK_WINDOWS; without a plan, a
+// chunk is about STREAM_CHUNK_CELLS model cells of work (2.2 Mb at -p 100)
+// at most.
+const unsigned long STREAM_READ_WINDOW = 32768;
+const unsigned long STREAM_MIN_READ_WINDOW = 8192;
+const unsigned long long STREAM_WINDOWS_PER_CHUNK = 8;
+const unsigned long long STREAM_MIN_CHUNK_WINDOWS = 2;
+const double STREAM_CHUNK_CELLS = 4.4e9;
+
 #define DEBUG_STRING ""
 #ifdef DEBUG_PRAGMA
 #undef DEBUG_STRING
@@ -20,12 +50,17 @@
 struct Settings {
   std::string args = "";
 
-  // Are we displaying the citation text?
   bool cite = false;
 
   // Input settings
   std::string in_file = "";
-  bool read_all = false;
+  // Use every thread asked for, even when fewer would be as fast (see
+  // plan_threads)
+  bool force_threads = false;
+  int threads_requested = 1; // --threads as given (plan_threads may lower it)
+  // Symbols per chunk of a sequence with threads, from plan_threads (0: not
+  // planned, see stream_chunk_windows)
+  unsigned long long stream_chunk = 0;
 
   // Output settings
   std::string out_file = "";
@@ -46,7 +81,6 @@ struct Settings {
   bool show_seq = false;
   bool show_deltas = false;
   bool show_trace = false;
-  bool show_wid = false;
   bool show_logo_nums = false;
   bool hide_settings = false;
   bool suppress_out = false;
@@ -58,9 +92,11 @@ struct Settings {
 
   // System settings
   int threads = 1;
-  long long window_size = -1;
-  long long overlap = -1;
-  long long windows = 1024;
+  // The columns a SequenceStream keeps (--matrix_buffer; -1 until set)
+  long long matrix_buffer = -1;
+  bool deprecated_read_all = false; // -r/--read_all: ignored since 1.4
+  // Print what the streams did to stderr
+  bool stream_stats = false;
   bool show_memory = false;
 
   // Filter settings
@@ -105,8 +141,7 @@ struct Settings {
   float split_threshold = 3.5;
   unsigned long long split_depth = 5;
   unsigned long long min_split_window = 15;
-  // TODO
-  //  implement these
+  // TODO: not used yet
   unsigned long long max_namable_period = 50;
   unsigned long long max_highfi_naming = 20;
 
@@ -124,9 +159,32 @@ struct Settings {
   void set_multi_option();
   bool parse_input(int argc, const char **argv);
   bool parse_multi_input(int argc, const char **argv, std::string arg_str);
-  int calculate_num_states();
+  // The smallest --matrix_buffer these -p, -i and -d allow (StreamMinBuffer)
+  unsigned long long stream_min_buffer() const;
+  // Bytes of the matrix per kept column (see UMatrix: the score and
+  // traceback of every order, and the blocked kernel's emission arrays).
+  double matrix_bytes_per_column() const;
+  // Which limit set the default --matrix_buffer
+  enum class BufferLimit { Minimum, Floor };
+  long long default_matrix_buffer(BufferLimit *why) const;
+  // Lowers threads to the fewest that analyse the input within PLAN_MIN_GAIN
+  // (cli.cpp) of the predicted time of all of them (from the sequence
+  // lengths in the input), unless force_threads, and sets stream_chunk. Only
+  // for a regular file (a pipe cannot be read twice). Returns whether it
+  // lowered threads. Not used by --tune, which runs many settings.
+  bool plan_threads();
+  double model_cells() const; // model cells per column
+  // The reader's window length, windows per chunk (with threads), and
+  // windows in the reader's pool (see StreamScheduler)
+  unsigned long stream_read_window() const;
+  unsigned long long stream_chunk_windows() const;
+  long long stream_pool_windows() const;
+  // Chunks StreamScheduler reads ahead of the first one a stream reads
+  static size_t stream_horizon_chunks(size_t threads);
   void assign_settings();
-  void print_memory_usage();
+  // main passes stdout with --mem, else stderr (to keep it out of output on
+  // stdout)
+  void print_memory_usage(FILE *out);
   std::string json_string();
 };
 

@@ -380,7 +380,7 @@ struct SteadyOrder {
 void UModel::CalculateCurrentColumn(SequenceWindow *sequence, int nucIndex,
                                     bool *canBeRepetitive) {
   const symbol *seq = sequence->seq;
-  size_t seqLen = sequence->maxLength + sequence->maxOverlap + 1;
+  size_t seqLen = sequence->maxLength + 1;
   size_t maxOrder = matrix->maxPeriod > 0 ? matrix->maxPeriod - 1 : 0;
   if (fastColumns && maxOrder > 0 && nucIndex >= 0 &&
       (size_t)nucIndex < seqLen) {
@@ -451,17 +451,263 @@ bool UModel::ColumnIsSteady(size_t seqLen, int nucIndex) const {
 // The steady-state column for orders 1..nOrders: the blocked kernel, or the
 // fused scalar one for models with few indel cells per order.
 void UModel::SteadyColumn(const symbol *seq, size_t i, size_t nOrders) {
+  UMatrix *m = matrix;
+  const size_t cur = m->currentColumnIndex;
+  float bg = m->ScoreColumn(cur - 1)[0] + tscore[CT_BACKGROUND][CT_BACKGROUND];
+  int bgFrom = 0;
+  SteadyOrders(seq, i, cur, 1, nOrders, bg, bgFrom);
+  m->ScoreColumn(cur)[0] = bg;
+  m->tracebackColumns[cur][0] = bgFrom;
+  m->history[cur] = bg;
+}
+
+void UModel::SteadyOrders(const symbol *seq, size_t i, size_t cur,
+                          size_t oFrom, size_t oTo, float &bg, int &bgFrom) {
+  if (orderBest.size() < matrix->maxPeriod) {
+    orderBest.resize(matrix->maxPeriod);
+    orderBestFrom.resize(matrix->maxPeriod);
+    orderEs.resize(matrix->maxPeriod);
+  }
   if (UseBlockedKernel())
-    CalculateSteadyColumn(seq, i, nOrders);
+    CalculateSteadyColumn(seq, i, cur, oFrom, oTo, bg, bgFrom);
   else
-    CalculateSteadyColumnFused(seq, i, nOrders);
+    CalculateSteadyColumnFused(seq, i, cur, oFrom, oTo, bg, bgFrom);
+}
+
+// The work of each order, for sharing them among a team: a steady column's
+// cells, and ReanchorIndelCells's (about the order times its indel cells).
+void UModel::PlanTeam() {
+  columnCells.clear();
+  anchorCost.clear();
+  UMatrix *m = matrix;
+  if (m->cellsPerColumn < STEADY_TEAM_MIN_CELLS || m->maxPeriod < 3)
+    return;
+  columnCells.assign(m->maxPeriod + 1, 0);
+  anchorCost.assign(m->maxPeriod + 1, 0);
+  for (size_t o = 1; o < m->maxPeriod; ++o) {
+    double indels = (double)(std::min<size_t>(m->maxInsertions, o - 1) +
+                             std::min<size_t>(m->maxDeletions, o - 1));
+    columnCells[o + 1] = columnCells[o] + 1 + indels;
+    anchorCost[o + 1] = anchorCost[o] + indels * (double)o;
+  }
+}
+
+// Thread k of n takes orders Share(k) .. Share(k + 1) - 1 of 1..maxPeriod-1,
+// about a 1/n of prefix (a cumulative cost by order, see PlanTeam).
+size_t UModel::Share(const std::vector<double> &prefix, size_t k,
+                     size_t n) const {
+  const size_t top = matrix->maxPeriod; // one past the last order
+  if (k == 0)
+    return 1;
+  if (k >= n)
+    return top;
+  const double want = prefix[top] * (double)k / (double)n;
+  size_t o = (size_t)(std::lower_bound(prefix.begin() + 1,
+                                       prefix.begin() + top + 1, want) -
+                      prefix.begin());
+  return std::max<size_t>(1, std::min(o, top));
+}
+
+namespace {
+
+// CalculateColumns with a team (WaveWork): the orders are split into blocks
+// of about the same number of cells: block 0 (orders 1 ..), which thread 0
+// (the team's model's) computes, and WAVE_BLOCKS_PER_THREAD for each thread.
+// A thread computes its own blocks for up to WAVE_GRAB columns at a time
+// (thread 0 one column at a time, so as to be back for block 0 as soon as it
+// can go on), and takes another's when none of its own can go on.
+const size_t WAVE_BLOCKS_PER_THREAD = 3;
+const size_t WAVE_MAX_BLOCKS = 128;
+const size_t WAVE_GRAB = 64;
+const size_t WAVE_RING = 256; // columns of partial maxima kept
+
+struct alignas(CACHE_LINE_BYTES) WaveBlock {
+  std::atomic<size_t> done{0};    // columns of the run completed
+  std::atomic<bool> taken{false}; // a thread is computing it
+  size_t oFrom = 1, oTo = 0, lead = 1;
+};
+
+struct alignas(CACHE_LINE_BYTES) WaveColumn {
+  std::atomic<size_t> arrived{0}; // blocks that have computed the column
+  float bg[WAVE_MAX_BLOCKS];      // their running maxima of the exits
+  int bgFrom[WAVE_MAX_BLOCKS];
+};
+
+} // namespace
+
+struct UModel::Wave {
+  UModel *model;
+  const symbol *seq;
+  size_t i0, cur0, count, blocks, planned;
+  WaveBlock block[WAVE_MAX_BLOCKS];
+  WaveColumn column[WAVE_RING];
+  alignas(CACHE_LINE_BYTES) std::atomic<size_t> final{0}; // columns whose background
+                                             // row is complete
+};
+
+// Columns cur0 .. cur0 + count - 1 (for positions i0 ..), every order
+// steady, on the n threads of a team. Nothing in a column depends on other
+// orders but its background row: the first strictly greatest of the base
+// (background to background) and of every order's exit, in order of the
+// orders. So each block of orders keeps the running maximum of its orders'
+// exits for each column, and the last block to compute a column completes
+// its background row from them, in order of the blocks, which gives the same
+// row. The row of column t is read by order o only at column t + o - 1
+// (order 1 reads its own column's running maximum, and the base), so a block
+// whose first order is oFrom may be up to oFrom - 1 columns ahead of the
+// last complete row; block 0 (with order 2) is the only one that waits for
+// every row, and its thread does little else.
+void UModel::WaveWork(void *arg, size_t k, size_t n) {
+  Wave *w = (Wave *)arg;
+  UModel *u = w->model;
+  UMatrix *m = u->matrix;
+  const size_t count = w->count;
+  const size_t nb = w->blocks;
+  const float tBgBg = u->tscore[CT_BACKGROUND][CT_BACKGROUND];
+  // Its own blocks (none if more threads joined than were planned for)
+  size_t homeFrom = 0, homeTo = 0;
+  if (k < w->planned) {
+    homeFrom = 1 + k * (nb - 1) / w->planned;
+    homeTo = 1 + (k + 1) * (nb - 1) / w->planned;
+  }
+  (void)n;
+  while (true) {
+    size_t f = w->final.load(std::memory_order_acquire);
+    if (f >= count)
+      return;
+    // A block that can go on: its own first, else the one furthest behind
+    size_t pick = nb;
+    for (int pass = k == 0 ? 0 : 1; pass < 3 && pick == nb; ++pass) {
+      // Block 0 (thread 0), its own blocks, any
+      size_t from = pass == 0 ? 0 : pass == 1 ? homeFrom : 0;
+      size_t to = pass == 0 ? 1 : pass == 1 ? homeTo : nb;
+      size_t pickDone = count;
+      for (size_t b = from; b < to; ++b) {
+        WaveBlock &bl = w->block[b];
+        size_t d = bl.done.load(std::memory_order_acquire);
+        if (d >= count || d + 1 > f + bl.lead || d >= pickDone ||
+            bl.taken.load(std::memory_order_relaxed))
+          continue;
+        pick = b;
+        pickDone = d;
+      }
+      if (pick != nb &&
+          w->block[pick].taken.exchange(true, std::memory_order_acquire))
+        pick = nb;
+    }
+    if (pick == nb) {
+      SpinPause();
+      continue;
+    }
+    WaveBlock &bl = w->block[pick];
+    const size_t grab = k == 0 && pick != 0 ? 1 : WAVE_GRAB;
+    size_t j = bl.done.load(std::memory_order_acquire);
+    for (size_t g = 0; g < grab && j < count; ++g, ++j) {
+      if (j + 1 > f + bl.lead) {
+        f = w->final.load(std::memory_order_acquire);
+        if (j + 1 > f + bl.lead)
+          break;
+      }
+      const size_t cur = w->cur0 + j;
+      float bg = -INFINITY;
+      int bgFrom = 0;
+      if (pick == 0) // the base: needs column j - 1's row, so lead is 1
+        bg = m->history[cur - 1] + tBgBg;
+      u->SteadyOrders(w->seq, w->i0 + j, cur, bl.oFrom, bl.oTo, bg, bgFrom);
+      WaveColumn &col = w->column[j % WAVE_RING];
+      col.bg[pick] = bg;
+      col.bgFrom[pick] = bgFrom;
+      bl.done.store(j + 1, std::memory_order_release);
+      if (col.arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == nb) {
+        // The last block of column j: complete its row. Column j - 1's is
+        // complete (block 0 waited for it).
+        float best = col.bg[0];
+        int from = col.bgFrom[0];
+        for (size_t b = 1; b < nb; ++b) {
+          if (col.bg[b] > best) {
+            best = col.bg[b];
+            from = col.bgFrom[b];
+          }
+        }
+        m->ScoreColumn(cur)[0] = best;
+        m->tracebackColumns[cur][0] = from;
+        m->history[cur] = best;
+        col.arrived.store(0, std::memory_order_relaxed);
+        w->final.store(j + 1, std::memory_order_release);
+      }
+    }
+    bl.taken.store(false, std::memory_order_release);
+  }
+}
+
+void UModel::CalculateColumns(SequenceWindow *sequence, int nucIndex,
+                              size_t count) {
+  const symbol *seq = sequence->seq;
+  const size_t seqLen = sequence->maxLength + 1;
+  UMatrix *m = matrix;
+  const bool wave = team != nullptr && team->Helpers() > 0 &&
+                    count >= WAVE_MIN_COLUMNS && SplitsColumns() &&
+                    fastColumns && nucIndex >= 0 &&
+                    (size_t)nucIndex + count <= seqLen &&
+                    ColumnIsSteady(seqLen, nucIndex);
+  if (!wave) {
+    for (size_t k = 0; k < count; ++k)
+      CalculateCurrentColumn(sequence, nucIndex + (int)k);
+    return;
+  }
+  // Every later column is steady too (the bounds only rise)
+  if (UseBlockedKernel()) {
+    size_t back = m->steady.maxSequenceBack > 0
+                      ? (size_t)m->steady.maxSequenceBack
+                      : 0;
+    positionEmissions.Fill(seq, seqLen, (size_t)nucIndex + count - 1,
+                           back + count - 1, mscore, bscore);
+  }
+  if (orderBest.size() < m->maxPeriod) {
+    orderBest.resize(m->maxPeriod);
+    orderBestFrom.resize(m->maxPeriod);
+    orderEs.resize(m->maxPeriod);
+  }
+  if (!wave_)
+    wave_.reset(new Wave());
+  Wave *w = wave_.get();
+  w->model = this;
+  w->seq = seq;
+  w->i0 = (size_t)nucIndex;
+  w->cur0 = m->currentColumnIndex;
+  w->count = count;
+  // Blocks for the threads that may join (should fewer join, the others
+  // take the blocks of those that did not)
+  const size_t threads = std::max<size_t>(2, (size_t)team->Helpers() + 1);
+  size_t nb = std::min(WAVE_MAX_BLOCKS, 1 + WAVE_BLOCKS_PER_THREAD * threads);
+  nb = std::min<size_t>(nb, m->maxPeriod - 1);
+  w->blocks = nb;
+  w->planned = threads;
+  for (size_t b = 0; b < nb; ++b) {
+    WaveBlock &bl = w->block[b];
+    bl.oFrom = Share(columnCells, b, nb);
+    bl.oTo = Share(columnCells, b + 1, nb) - 1;
+    // Columns ahead of the last complete row it may be (see WaveWork)
+    size_t lead = immediateTransitionToRepeat || b == 0
+                      ? 1
+                      : std::max<size_t>(1, bl.oFrom - 1);
+    bl.lead = std::min(lead, WAVE_RING - 1);
+    bl.done.store(0, std::memory_order_relaxed);
+    bl.taken.store(false, std::memory_order_relaxed);
+  }
+  for (auto &c : w->column)
+    c.arrived.store(0, std::memory_order_relaxed);
+  w->final.store(0, std::memory_order_relaxed);
+  team->Run(&UModel::WaveWork, w);
+  m->MoveTo(w->cur0 + count);
 }
 
 // CalculateSteadyColumn for models with few indel cells per order: one pass
 // over the orders, scalar, which is faster when the orders have fewer than two
 // full blocks. The same operations in the same order, so the same result.
 void UModel::CalculateSteadyColumnFused(const symbol *seq, size_t i,
-                                        size_t nOrders) {
+                                        size_t cur, size_t oFrom, size_t oTo,
+                                        float &bg, int &bgFrom) {
   const float tBgBg = tscore[CT_BACKGROUND][CT_BACKGROUND];
   const float tMaBg = tscore[CT_MATCH][CT_BACKGROUND];
   const float tBgMa = tscore[CT_BACKGROUND][CT_MATCH];
@@ -470,12 +716,11 @@ void UModel::CalculateSteadyColumnFused(const symbol *seq, size_t i,
   const float tDeMa = tscore[CT_DELETION][CT_MATCH];
 
   UMatrix *m = matrix;
-  const size_t cur = m->currentColumnIndex;
   const size_t maxIns = m->maxInsertions;
   const size_t maxDel = m->maxDeletions;
-  int *ct = m->currentTracebackColumn;
-  float *c = m->currentScoreColumn;
-  const float *p = m->previousScoreColumn;
+  int *ct = m->tracebackColumns[cur];
+  float *c = m->ScoreColumn(cur);
+  const float *p = m->ScoreColumn(cur - 1);
   const size_t stride = m->historyStride;
   float *history = m->history;
   // The background (order 0) or order-order match score of the column d >= 1
@@ -493,20 +738,17 @@ void UModel::CalculateSteadyColumnFused(const symbol *seq, size_t i,
 #define EMIT(q) diff[seq[i - (q)]][sI]
 #define EMIT_BACK(q, d) diff[seq[i - (d) - (q)]][seq[i - (d)]]
 
-  c[0] = p[0] + tBgBg;
-  ct[0] = 0;
-
-  size_t r = 1;
-  for (size_t o = 1; o <= nOrders; ++o) {
+  size_t r = m->matchRows[oFrom];
+  for (size_t o = oFrom; o <= oTo; ++o) {
     int order = (int)o;
 
     // The match row: first its exit to the background row
     float score = p[r] + tMaBg;
     score += (order)*periodDecay;
     score += periodDecayOffset;
-    if (score > c[0]) {
-      c[0] = score;
-      ct[0] = (int)r;
+    if (score > bg) {
+      bg = score;
+      bgFrom = (int)r;
     }
 
     float zscore;
@@ -514,7 +756,7 @@ void UModel::CalculateSteadyColumnFused(const symbol *seq, size_t i,
       zscore = p[0];
     } else {
       // Order 1 reads the current column's background row live
-      zscore = o == 1 ? c[0] : BACK(0, o - 1);
+      zscore = o == 1 ? bg : BACK(0, o - 1);
       zscore += tBgBg * order;
     }
     float es = EMIT(o);
@@ -579,7 +821,6 @@ void UModel::CalculateSteadyColumnFused(const symbol *seq, size_t i,
     ct[o] = bestFrom;
     r += 1 + nIns + nDel;
   }
-  history[cur] = c[0];
 #undef BACK
 #undef EMIT
 #undef EMIT_BACK
@@ -596,8 +837,9 @@ void UModel::CalculateSteadyColumnFused(const symbol *seq, size_t i,
 // With every order this is the whole column; with fewer, the caller fills the
 // remaining rows with CalculateGeneralRows and records the history. Does not
 // move the matrix forward.
-void UModel::CalculateSteadyColumn(const symbol *seq, size_t i,
-                                   size_t nOrders) {
+void UModel::CalculateSteadyColumn(const symbol *seq, size_t i, size_t cur,
+                                   size_t oFrom, size_t oTo, float &bg,
+                                   int &bgFrom) {
   const PositionEmissions &pe = positionEmissions;
   const float tBgBg = tscore[CT_BACKGROUND][CT_BACKGROUND];
   const float tMaBg = tscore[CT_MATCH][CT_BACKGROUND];
@@ -607,12 +849,11 @@ void UModel::CalculateSteadyColumn(const symbol *seq, size_t i,
   const float tDeMa = tscore[CT_DELETION][CT_MATCH];
 
   UMatrix *m = matrix;
-  const size_t cur = m->currentColumnIndex;
   const size_t maxIns = m->maxInsertions;
   const size_t maxDel = m->maxDeletions;
-  int *ct = m->currentTracebackColumn;
-  float *c = m->currentScoreColumn;
-  const float *p = m->previousScoreColumn;
+  int *ct = m->tracebackColumns[cur];
+  float *c = m->ScoreColumn(cur);
+  const float *p = m->ScoreColumn(cur - 1);
   const size_t stride = m->historyStride;
   float *history = m->history;
   const int *matchRows = m->matchRows;
@@ -620,23 +861,15 @@ void UModel::CalculateSteadyColumn(const symbol *seq, size_t i,
   // EmissionScore(i, q) = diff[seq[i - q]][seq[i]]
   const float *emitI = pe.Against(seq[i]);
 
-  // The background row's running max stays in locals and is written once at
-  // the end, so the loop over orders does not go through memory for it.
-  float bg = p[0] + tBgBg;
-  int bgFrom = 0;
-
-  if (orderBest.size() < nOrders + 1) {
-    orderBest.resize(nOrders + 1);
-    orderBestFrom.resize(nOrders + 1);
-    orderEs.resize(nOrders + 1);
-  }
+  // (orderBest and the others are sized by SteadyColumn; each range writes
+  // only its own orders' entries.)
   float *best = orderBest.data();
   int *bestFrom = orderBestFrom.data();
   float *es = orderEs.data();
 
   // Pass 1: every order's match row, from the background row and from
   // itself, and its exit to the background row, in order.
-  for (size_t o = 1; o <= nOrders; ++o) {
+  for (size_t o = oFrom; o <= oTo; ++o) {
     size_t r = matchRows[o];
     int order = (int)o;
     float score = p[r] + tMaBg;
@@ -672,7 +905,7 @@ void UModel::CalculateSteadyColumn(const symbol *seq, size_t i,
   // their match row (after its own scores, as in the general path). Order 1
   // has none.
   if (maxIns + maxDel > 0) {
-    for (size_t o = 2; o <= nOrders; ++o) {
+    for (size_t o = std::max<size_t>(oFrom, 2); o <= oTo; ++o) {
       size_t nIns = std::min(maxIns, o - 1);
       size_t nDel = std::min(maxDel, o - 1);
       size_t r = matchRows[o];
@@ -732,14 +965,11 @@ void UModel::CalculateSteadyColumn(const symbol *seq, size_t i,
   }
 
   // Pass 3: the match rows, their history and their tracebacks.
-  for (size_t o = 1; o <= nOrders; ++o) {
+  for (size_t o = oFrom; o <= oTo; ++o) {
     c[matchRows[o]] = best[o];
     history[o * stride + cur] = best[o];
     ct[o] = bestFrom[o];
   }
-  c[0] = bg;
-  ct[0] = bgFrom;
-  history[cur] = bg;
 }
 
 // The general path of CalculateCurrentColumn for rows startRow.. of the
@@ -748,8 +978,8 @@ void UModel::CalculateSteadyColumn(const symbol *seq, size_t i,
 // column's history or move the matrix forward.
 void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
                                   int startRow) {
-  bool cbr = false; // can be repetitive - true if it is possible for next
-                    // character to be repetitve
+  bool cbr = false; // can be repetitive: the next character may be in a
+                    // repeat
   float bestRepeatScore = NEG_INF;
 
   cell *desc = matrix->cellDescriptions;
@@ -759,8 +989,6 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
   int *ct = matrix->currentTracebackColumn;
 
   int matind = matrix->previousColumnIndex;
-
-  // CalculateEmissionScores(sequence->symbolFreqs[nucIndex]);
 
   for (int row = startRow; row < matrix->cellsPerColumn; ++row) {
     int bestToZero = 0;
@@ -778,10 +1006,8 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
 
       // ****NTH ORDER CELL****
       // Can be transfered to from: zeroth order, nth order, insertion,
-      // deletion This will also check to see if it C_NONE inherits from
-      // C_MATCH This does not check insertion->match or deletion->match -
-      // those are done in
-      //      insertion and deletion cells
+      // deletion. Also offers its exit to the background row. Insertion and
+      // deletion exits are taken in those cells.
     case CT_MATCH: {
 
       // Check to see if match->none is a better score than none->none
@@ -798,8 +1024,7 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
         bestToZero = order;
       }
 
-      // Before we calculate normal match scores we need to check to see
-      // if we have had enough characters pass
+      // Too few columns yet for a match of this order
       if (matind < order) {
         c[row] = NEG_INF;
         ct[desc[row].order] = 0;
@@ -808,8 +1033,8 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
 
       // Calculate none->match
 
-      // Testing out having transitions to state n come from 0th order n
-      // characters previous
+      // Unless immediateTransitionToRepeat, enter from the background row
+      // order - 1 columns back, paying order background transitions
 
       float zscore = 0.0;
 
@@ -851,9 +1076,7 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
       int peridocity = order + desc[row].indelNumber;
       int minIndex = peridocity + order + 1; // 2 * order + indelnum
 
-      //  int indelNum = desc[row].indelNumber;
-
-      // We can proceed normally`
+      // Past the cell's first column: update from the previous column
       if (matind > minIndex) {
 
         // Check to see if the match state should transition from here
@@ -864,7 +1087,6 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
           ct[desc[row].order] = row;
         }
 
-        // Calculate new score based off of previous score
         score = p[row];
 
         // Update changes in match state score
@@ -883,39 +1105,11 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
 
       }
 
-      // We have to do a manual calculation of the score
+      // The cell's first column: computed from its match score
       else if (matind == minIndex) {
-        float score = matrix->PreviousScore(
-            parentIndex,
-            peridocity); // The match score this insertion comes from
-        score += 0.0;    // The emission score of the actual insertion = 0
-                         // = bscore[n] - bscore[n]
-
-        // Transition cost
-        score += tscore[CT_MATCH][CT_INSERTION];
-        // The extensions of an insertion of more than one base. Skipped for
-        // one base: adding t * 0 changes nothing for a finite t, and with
-        // --ii 0 (t = -inf) it made the score NaN, so that even single-base
-        // insertions could never be taken.
-        if (desc[row].indelNumber > 1)
-          score += tscore[CT_INSERTION][CT_INSERTION] *
-                   (float)(desc[row].indelNumber - 1);
-        // The bases after an indel are matches, so they pay the match to
-        // match transition (it was log2(1 - tp_matchToZero), cheaper than a
-        // match state, which made a path at period P - 1 with an insertion
-        // in every copy outscore the true period P of a long unit)
-        score += (double)tscore[CT_MATCH][CT_MATCH] * (float)order;
-
-        // We don not need to consider the insertion cost at this point
-        // because the insertion state is 0th order, and will have
-        // emission score = 1 = bscore/bscore = e^0
-
-        // Calculate emission scores from j states
-        for (int j = 0; j < desc[row].order; ++j) {
-
-          score += EmissionScore(sequence, nucIndex - j, peridocity);
-        }
-
+        float score = FirstInsertionScore(
+            sequence, nucIndex, matrix->PreviousScore(parentIndex, peridocity),
+            desc[row]);
         c[row] = score;
 
       }
@@ -936,7 +1130,7 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
       int delOrder = order - indelNum;
       int EOrder = 2 * order - indelNum;
 
-      // Proceed normally
+      // Past the cell's first column: update from the previous column
       if (matind > minIndex) {
 
         // Check to see if the match state can transition from the del
@@ -946,17 +1140,9 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
         if (score > c[parentIndex]) {
           c[parentIndex] = score;
           ct[desc[row].order] = row;
-
-          // printf("del[%i for %i:%i,%i,%i,%i] :%f vs %f to p %f (%f,
-          // %f= (%f with %f)\n", row, nucIndex, minIndex,
-          // parentIndex, order, indelNum, p[row], score,
-          // c[parentIndex], d, f, matrix->PreviousScore(parentIndex,
-          // order), matrix->PreviousScore(parentIndex, order + 1));
         }
 
         score = p[row];
-        // if (nucIndex > 3000000)
-        // printf("%f\n", score);
         // Update changes in match state score
         score -= matrix->PreviousScore(parentIndex, order + 1);
         score += matrix->PreviousScore(parentIndex, order);
@@ -969,39 +1155,14 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
         score -= PreviousEmissionScore(sequence, nucIndex, EOrder, indelNum);
         score += EmissionScore(sequence, nucIndex, EOrder);
 
-        c[row] = score; // score;
+        c[row] = score;
 
       }
 
       else if (matind == minIndex) {
-
-        // Get the match state score
-        float score = matrix->PreviousScore(parentIndex, order);
-        // float oscore = p[row];
-
-        // Calculate transition score
-        score += tscore[CT_MATCH][CT_DELETION];
-        // As for insertions (--dd 0)
-        if (indelNum > 1)
-          score += tscore[CT_DELETION][CT_DELETION] * (float)(indelNum - 1);
-        // The bases after an indel are matches, so they pay the match to
-        // match transition (it was log2(1 - tp_matchToZero), cheaper than a
-        // match state, which made a path at period P - 1 with an insertion
-        // in every copy outscore the true period P of a long unit)
-        score += (double)tscore[CT_MATCH][CT_MATCH] * (float)order;
-
-        // Calculate deletion state emission scores
-        for (int j = 0; j < order - indelNum; ++j) {
-          int place = nucIndex - order + 1 + j;
-          score += EmissionScore(sequence, place, delOrder);
-        }
-
-        // Calculate E scores
-        for (int j = 0; j < indelNum; ++j) {
-          int place = nucIndex - j;
-          score += EmissionScore(sequence, place, EOrder);
-        }
-
+        float score = FirstDeletionScore(
+            sequence, nucIndex, matrix->PreviousScore(parentIndex, order),
+            desc[row]);
         c[row] = score;
 
       }
@@ -1016,17 +1177,14 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
     default:
       break;
     }
-
-    //  if (bestToZero > 0)
-    //    printf("%i\n", bestToZero);
   }
 
-  // Right now we don't do anything with CanBeRepetitive
+  // cbr is not used
 }
 
 void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
-  bool cbr = false; // can be repetitive - true if it is possible for next
-                    // character to be repetitve
+  bool cbr = false; // can be repetitive: the next character may be in a
+                    // repeat
   float bestRepeatScore = NEG_INF;
 
   cell *desc = matrix->cellDescriptions;
@@ -1036,8 +1194,6 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
   int *ct = matrix->currentTracebackColumn;
 
   int matind = matrix->previousColumnIndex;
-
-  // CalculateEmissionScores(sequence->symbolFreqs[nucIndex]);
 
   for (int row = 0; row < matrix->cellsPerColumn; ++row) {
     int bestToZero = 0;
@@ -1055,10 +1211,8 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
 
       // ****NTH ORDER CELL****
       // Can be transfered to from: zeroth order, nth order, insertion,
-      // deletion This will also check to see if it C_NONE inherits from
-      // C_MATCH This does not check insertion->match or deletion->match -
-      // those are done in
-      //      insertion and deletion cells
+      // deletion. Also offers its exit to the background row. Insertion and
+      // deletion exits are taken in those cells.
     case CT_MATCH: {
 
       // Check to see if match->none is a better score than none->none
@@ -1075,8 +1229,7 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
         bestToZero = order;
       }
 
-      // Before we calculate normal match scores we need to check to see
-      // if we have had enough characters pass
+      // Too few columns yet for a match of this order
       if (matind < order) {
         c[row] = NEG_INF;
         ct[desc[row].order] = 0;
@@ -1085,8 +1238,8 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
 
       // Calculate none->match
 
-      // Testing out having transitions to state n come from 0th order n
-      // characters previous
+      // Unless immediateTransitionToRepeat, enter from the background row
+      // order - 1 columns back, paying order background transitions
 
       float zscore = 0.0;
 
@@ -1128,9 +1281,7 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
       int peridocity = order + desc[row].indelNumber;
       int minIndex = peridocity + order + 1; // 2 * order + indelnum
 
-      //  int indelNum = desc[row].indelNumber;
-
-      // We can proceed normally`
+      // Past the cell's first column: update from the previous column
       if (matind > minIndex) {
 
         // Check to see if the match state should transition from here
@@ -1140,7 +1291,6 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
           ct[desc[row].order] = row;
         }
 
-        // Calculate new score based off of previous score
         score = p[row];
 
         // Update changes in match state score
@@ -1154,7 +1304,7 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
 
       }
 
-      // We have to do a manual calculation of the score
+      // The cell's first column: computed from its match score
       else if (matind == minIndex) {
         float score = matrix->PreviousScore(
             parentIndex,
@@ -1164,22 +1314,16 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
 
         // Transition cost
         score += tscore[CT_MATCH][CT_INSERTION];
-        // The extensions of an insertion of more than one base. Skipped for
-        // one base: adding t * 0 changes nothing for a finite t, and with
-        // --ii 0 (t = -inf) it made the score NaN, so that even single-base
-        // insertions could never be taken.
+        // The extensions of an insertion of more than one base. Skipped for one
+        // base: t * 0 is NaN when t = -inf (--ii 0), which would rule out
+        // single-base insertions too.
         if (desc[row].indelNumber > 1)
           score += tscore[CT_INSERTION][CT_INSERTION] *
                    (float)(desc[row].indelNumber - 1);
-        // The bases after an indel are matches, so they pay the match to
-        // match transition (it was log2(1 - tp_matchToZero), cheaper than a
-        // match state, which made a path at period P - 1 with an insertion
-        // in every copy outscore the true period P of a long unit)
+        // The bases after an indel are matches, so they pay the match to match
+        // transition (a cheaper one lets a path at period P - 1 with an
+        // insertion in every copy outscore the true period P of a long unit).
         score += (double)tscore[CT_MATCH][CT_MATCH] * (float)order;
-
-        // We don not need to consider the insertion cost at this point
-        // because the insertion state is 0th order, and will have
-        // emission score = 1 = bscore/bscore = e^0
 
         c[row] = score;
 
@@ -1201,7 +1345,7 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
       int delOrder = order - indelNum;
       int EOrder = 2 * order - indelNum;
 
-      // Proceed normally
+      // Past the cell's first column: update from the previous column
       if (matind > minIndex) {
 
         // Check to see if the match state can transition from the del
@@ -1210,22 +1354,14 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
         if (score > c[parentIndex]) {
           c[parentIndex] = score;
           ct[desc[row].order] = row;
-
-          // printf("del[%i for %i:%i,%i,%i,%i] :%f vs %f to p %f (%f,
-          // %f= (%f with %f)\n", row, nucIndex, minIndex,
-          // parentIndex, order, indelNum, p[row], score,
-          // c[parentIndex], d, f, matrix->PreviousScore(parentIndex,
-          // order), matrix->PreviousScore(parentIndex, order + 1));
         }
 
         score = p[row];
-        // if (nucIndex > 3000000)
-        // printf("%f\n", score);
         // Update changes in match state score
         score -= matrix->PreviousScore(parentIndex, order + 1);
         score += matrix->PreviousScore(parentIndex, order);
 
-        c[row] = score; // score;
+        c[row] = score;
 
       }
 
@@ -1233,17 +1369,13 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
 
         // Get the match state score
         float score = matrix->PreviousScore(parentIndex, order);
-        // float oscore = p[row];
 
         // Calculate transition score
         score += tscore[CT_MATCH][CT_DELETION];
         // As for insertions (--dd 0)
         if (indelNum > 1)
           score += tscore[CT_DELETION][CT_DELETION] * (float)(indelNum - 1);
-        // The bases after an indel are matches, so they pay the match to
-        // match transition (it was log2(1 - tp_matchToZero), cheaper than a
-        // match state, which made a path at period P - 1 with an insertion
-        // in every copy outscore the true period P of a long unit)
+        // As for insertions
         score += (double)tscore[CT_MATCH][CT_MATCH] * (float)order;
 
         c[row] = score;
@@ -1264,7 +1396,109 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
 
   matrix->RecordHistory(matrix->currentColumnIndex);
   matrix->MoveMatrixForward();
-  // Right now we don't do anything with CanBeRepetitive
+  // canBeRepetitive is not set
+}
+
+void UModel::ReanchorIndelCells(SequenceWindow *sequence) {
+  // With a team the orders are shared out by their cost (see PlanTeam).
+  if (team != nullptr && team->Helpers() > 0 && SplitsColumns()) {
+    struct Job {
+      UModel *model;
+      SequenceWindow *sequence;
+    } job = {this, sequence};
+    team->Run(
+        [](void *arg, size_t k, size_t n) {
+          Job *j = (Job *)arg;
+          UModel *u = j->model;
+          size_t from = u->Share(u->anchorCost, k, n);
+          size_t to = u->Share(u->anchorCost, k + 1, n);
+          if (from < to)
+            u->ReanchorIndelCellsRange(j->sequence, from, to - 1);
+        },
+        &job);
+    return;
+  }
+  ReanchorIndelCellsRange(sequence, 1, matrix->maxPeriod - 1);
+}
+
+void UModel::ReanchorIndelCellsRange(SequenceWindow *sequence, size_t oFrom,
+                                     size_t oTo) {
+  UMatrix *m = matrix;
+  const unsigned long long col = m->previousColumnIndex;
+  const int nucIndex = (int)col - 1; // the symbol of column col
+  float *f = m->ScoreColumn(col);
+  cell *desc = m->cellDescriptions;
+  const unsigned long long rowFrom = m->matchRows[oFrom];
+  const unsigned long long rowTo =
+      oTo + 1 < m->maxPeriod ? m->matchRows[oTo + 1] : m->cellsPerColumn;
+  for (unsigned long long row = rowFrom; row < rowTo; ++row) {
+    cell d = desc[row];
+    int order = d.order;
+    int k = d.indelNumber;
+    // The cells before their first column (the bounds of SteadyState, see
+    // UMatrix::CreateMatrix) are left as they are.
+    if (d.type == CT_INSERTION) {
+      if ((long long)col <= 2LL * order + k + 1)
+        continue;
+      f[row] = FirstInsertionScore(sequence, nucIndex,
+                                   m->HistoryAt(col - (order + k), order), d);
+    } else if (d.type == CT_DELETION) {
+      if ((long long)col <= 3LL * order)
+        continue;
+      f[row] = FirstDeletionScore(sequence, nucIndex,
+                                  m->HistoryAt(col - order, order), d);
+    }
+  }
+}
+
+// The score of insertion cell d in the column of symbol nucIndex, computed
+// from the match score it comes from (order + indelNumber columns back), as
+// in the first column the cell can be in. Later columns update it from the
+// column before instead.
+float UModel::FirstInsertionScore(SequenceWindow *sequence, int nucIndex,
+                                  float parentScore, const cell &d) {
+  int order = d.order;
+  int periodicity = order + d.indelNumber;
+  // The emission score of the inserted bases is 0 (= bscore - bscore).
+  float score = parentScore;
+  score += tscore[CT_MATCH][CT_INSERTION];
+  // The extensions of an insertion of more than one base. Skipped for one base:
+  // t * 0 is NaN when t = -inf (--ii 0), which would rule out single-base
+  // insertions too.
+  if (d.indelNumber > 1)
+    score += tscore[CT_INSERTION][CT_INSERTION] * (float)(d.indelNumber - 1);
+  // The bases after an indel are matches, so they pay the match to match
+  // transition (a cheaper one lets a path at period P - 1 with an insertion in
+  // every copy outscore the true period P of a long unit).
+  score += (double)tscore[CT_MATCH][CT_MATCH] * (float)order;
+  // Emission scores of the J states
+  for (int j = 0; j < order; ++j)
+    score += EmissionScore(sequence, nucIndex - j, periodicity);
+  return score;
+}
+
+// As FirstInsertionScore, for deletion cell d (its match score is order
+// columns back).
+float UModel::FirstDeletionScore(SequenceWindow *sequence, int nucIndex,
+                                 float parentScore, const cell &d) {
+  int order = d.order;
+  int indelNum = d.indelNumber;
+  int delOrder = order - indelNum;
+  int EOrder = 2 * order - indelNum;
+  float score = parentScore;
+  score += tscore[CT_MATCH][CT_DELETION];
+  // As for insertions (--dd 0)
+  if (indelNum > 1)
+    score += tscore[CT_DELETION][CT_DELETION] * (float)(indelNum - 1);
+  // As for insertions
+  score += (double)tscore[CT_MATCH][CT_MATCH] * (float)order;
+  // Deletion state emission scores
+  for (int j = 0; j < order - indelNum; ++j)
+    score += EmissionScore(sequence, nucIndex - order + 1 + j, delOrder);
+  // E state emission scores
+  for (int j = 0; j < indelNum; ++j)
+    score += EmissionScore(sequence, nucIndex - j, EOrder);
+  return score;
 }
 
 /*** UMODEL CLASS MANAGEMENT ***/

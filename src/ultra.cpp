@@ -7,35 +7,21 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
-#include <condition_variable>
-#include <deque>
-#include <map>
-#include <mutex>
-#include <thread>
 
+#include "StreamScheduler.hpp"
 #include "ultra.hpp"
+const unsigned long long Ultra::JOIN_READS;
+
 void Ultra::AnalyzeFile() {
 
   if (numberOfThreads <= 0) {
     fprintf(stderr, "Number of threads must be greater than 0.\n");
-    exit(-1);
+    exit(1);
   }
   reader->fastaReader->shuffle = shuffleSequence;
-  if (numberOfThreads == 1) {
-    reader->FillWindows();
-  } else {
-    // The workers start on the first windows while the rest are read; see
-    // AnalyzeFileWithWorkers.
-    reader->FillWindows(2 * (size_t)numberOfThreads);
-  }
-
   OutputULTRASettings();
   InitializeWriter();
-
-  if (numberOfThreads == 1)
-    AnalyzeFileWithThread();
-  else
-    AnalyzeFileWithWorkers();
+  AnalyzeFileStreaming();
 }
 
 void Ultra::InitializeWriter() {
@@ -50,7 +36,6 @@ SequenceWindow *Ultra::GetSequenceWindow(SequenceWindow *seq) {
   if (seq != nullptr)
     reader->AddWaitingWindow(seq);
 
-  // Check to see if we need to read more sequence first
   if (!reader->DoneReadingFile() && !reader->IsReading() &&
       reader->ReadyWindowsSize() == 0) {
     reader->SetIsReading(true);
@@ -61,145 +46,6 @@ SequenceWindow *Ultra::GetSequenceWindow(SequenceWindow *seq) {
   return reader->GetReadyWindow();
 }
 
-// The smallest read ID of a window that may still have repeats to come.
-unsigned long long Ultra::SmallestReadID() { return smallestReadID; }
-
-// One thread: windows are analysed in read order.
-void Ultra::AnalyzeFileWithThread() {
-  uthread *uth = threads[0];
-  SequenceWindow *currentWindow = GetSequenceWindow(nullptr);
-  while (currentWindow != nullptr || !reader->DoneReadingFile()) {
-    if (currentWindow != nullptr)
-      AnalyzeSequenceWindow(currentWindow, uth);
-
-    currentWindow = GetSequenceWindow(currentWindow);
-  }
-}
-
-// -t N: gives the output of AnalyzeFileWithThread. Windows are read in file
-// order and handed to the workers, and their results are applied in read
-// order, each window returning to the pool after its results, as the
-// one-thread loop does. Free windows are refilled a few at a time as they
-// come back, keeping two windows per worker queued, so the workers never wait
-// for a whole pool to be applied. Window contents and read ids depend only on
-// file order, so this does not change the output.
-//
-// (ULTRA 1.2 let every thread output the repeats of a shared buffer in turn,
-// so the output, and which repeats were joined across window boundaries,
-// changed from run to run.)
-void Ultra::AnalyzeFileWithWorkers() {
-  struct Done {
-    SequenceWindow *window;
-    std::vector<RepeatRegion *> repeats;
-  };
-
-  std::mutex jobLock;
-  std::condition_variable jobReady;
-  std::deque<std::pair<size_t, SequenceWindow *>> jobs;
-  bool noMoreJobs = false;
-
-  std::mutex doneLock;
-  std::condition_variable doneReady;
-  std::map<size_t, Done> done;
-
-  const size_t workers = (size_t)numberOfThreads;
-  const size_t queueTarget = 2 * workers;
-
-  std::vector<std::thread> pool;
-  for (size_t w = 0; w < workers; ++w) {
-    uthread *uth = threads[w];
-    pool.emplace_back([&, uth]() {
-      while (true) {
-        std::pair<size_t, SequenceWindow *> job;
-        {
-          std::unique_lock<std::mutex> lock(jobLock);
-          jobReady.wait(lock, [&]() { return noMoreJobs || !jobs.empty(); });
-          if (jobs.empty())
-            return;
-          job = jobs.front();
-          jobs.pop_front();
-        }
-        Done d;
-        d.window = job.second;
-        FindRepeatsInWindow(job.second, uth, d.repeats);
-        {
-          std::lock_guard<std::mutex> lock(doneLock);
-          done[job.first] = std::move(d);
-        }
-        doneReady.notify_one();
-      }
-    });
-  }
-
-  // Read order of the next window to hand out and of the next one whose
-  // results are applied.
-  size_t nextSent = 0;
-  size_t nextApplied = 0;
-  while (true) {
-    // Keep two windows per worker queued. Windows are read as soon as the
-    // pool has free ones; reading order and read ids do not depend on when
-    // this happens.
-    while (nextSent - nextApplied < queueTarget) {
-      if (reader->ReadyWindowsSize() == 0) {
-        if (reader->DoneReadingFile())
-          break;
-        reader->SetIsReading(true);
-        reader->FillWindows(workers);
-        reader->SetIsReading(false);
-      }
-      bool sent = false;
-      SequenceWindow *w;
-      while ((w = reader->GetReadyWindow()) != nullptr) {
-        {
-          std::lock_guard<std::mutex> lock(jobLock);
-          jobs.push_back(std::make_pair(nextSent, w));
-        }
-        jobReady.notify_one();
-        ++nextSent;
-        sent = true;
-      }
-      if (!sent) // The pool has no free window, or the file is done.
-        break;
-    }
-
-    if (nextApplied == nextSent) {
-      if (reader->DoneReadingFile() && reader->ReadyWindowsSize() == 0)
-        break;
-      continue;
-    }
-
-    // Apply results strictly in read order, as the one-thread loop does,
-    // returning each window to the pool afterwards.
-    Done d;
-    {
-      std::unique_lock<std::mutex> lock(doneLock);
-      doneReady.wait(lock, [&]() { return done.count(nextApplied) > 0; });
-      auto it = done.find(nextApplied);
-      d = std::move(it->second);
-      done.erase(it);
-    }
-    BeginWindow(d.window);
-    FinishWindow(d.repeats);
-    reader->AddWaitingWindow(d.window);
-    ++nextApplied;
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(jobLock);
-    noMoreJobs = true;
-  }
-  jobReady.notify_all();
-  for (auto &t : pool)
-    t.join();
-}
-
-double Ultra::Log2PvalForScore(float score, float period) const {
-  double loc = settings->p_value_loc;
-  double scale = settings->p_value_scale;
-  double freq = settings->p_value_freq;
-  return log2(exp(-1.0 * (score - loc) / scale) * freq);
-}
-
 double Ultra::PvalForScore(float score) const {
   double loc = settings->p_value_loc;
   double scale = settings->p_value_scale;
@@ -207,129 +53,120 @@ double Ultra::PvalForScore(float score) const {
   return exp(-1.0 * (score - loc) / scale) * freq;
 }
 
-// Library entry point: analyses seq as one window (it must fit the model, so
-// set window_size to at least the longest string) and returns its repeats,
-// which are not filtered, joined or written.
+// Library entry point: analyses seq as one sequence and returns its
+// repeats (coordinates from 0), which are not filtered, joined or written.
 std::vector<RepeatRegion *> *
 Ultra::FindRepeatsInString(const std::string &seq) {
-  // A window of n symbols fills matrix columns 1..n and then column n + 1
-  // without emission, so n must be below the matrix length.
-  uthread *uth = this->threads[0];
-  if (seq.length() >= uth->model->matrix->length) {
-    fprintf(stderr,
-            "ULTRA model has maximum size %llu but string has length %zu\n",
-            uth->model->matrix->length - 1, seq.length());
-
-    return nullptr;
-  }
-
-  // Create sequence window from the string
-  SequenceWindow *seq_window = new SequenceWindow(seq.length(), 0);
-  seq_window->length = seq.length();
-  seq_window->start = 0;
-  seq_window->end = seq.length();
-
-  // Fill sequence window
-  for (int i = 0; i < seq.length(); ++i) {
-    seq_window->seq[i] = SymbolForChar(seq[i]);
-  }
-
+  std::vector<symbol> symbols(seq.length());
+  for (size_t i = 0; i < seq.length(); ++i)
+    symbols[i] = SymbolForChar(seq[i]);
+  SequenceStream stream(this, threads[0]);
+  stream.Begin("", 0, 0);
+  stream.Feed(symbols.data(), (unsigned long)symbols.size());
+  stream.End();
   std::vector<RepeatRegion *> *repeats = new std::vector<RepeatRegion *>();
-  FindRepeatsInWindow(seq_window, uth, *repeats);
-  delete seq_window;
-
+  stream.TakeRepeats(*repeats);
   return repeats;
 }
 
-void Ultra::AnalyzeSequenceWindow(SequenceWindow *sequence, uthread *uth) {
-  BeginWindow(sequence);
-  std::vector<RepeatRegion *> repeats;
-  FindRepeatsInWindow(sequence, uth, repeats);
-  FinishWindow(repeats);
+void Ultra::ProcessRepeat(RepeatRegion *r, SequenceWindow *sequence,
+                          UMatrix *matrix, uthread *uth) {
+  r->StoreSequence(sequence);
+  r->StoreTraceback(matrix);
+  r->StoreScores(matrix);
+  r->GetLogoNumbers();
+  int splitWindow = std::max(r->repeatPeriod * settings->split_depth,
+                             settings->min_split_window);
+  if (r->repeatPeriod <= settings->max_split) {
+    if (r->repeatLength > 2 * splitWindow) {
+      r->splits = uth->splitter->SplitsForRegion(r, splitWindow,
+                                                 settings->split_threshold);
+      r->consensi = uth->splitter->ConsensiForSplit(r, r->splits, 0.65);
+      ValidateSplits(r->consensi, r->splits, 0.85);
+    } else {
+      r->splits = new std::vector<int>;
+      r->consensi = new std::vector<std::string>;
+      r->consensi->push_back(r->string_consensus);
+    }
+  }
 }
 
-// The read-ID bookkeeping for the window about to be applied.
-void Ultra::BeginWindow(SequenceWindow *sequence) {
-  activeReadID = sequence->readID;
-  if (activeReadID < smallestReadID)
-    smallestReadID = activeReadID;
-}
-
-// Hands a window's repeats to outRepeats and writes out what is complete once
-// the buffer is over repeatBuffer.
-void Ultra::FinishWindow(std::vector<RepeatRegion *> &repeats) {
+// Hands repeats, complete and in sequence order, to the output queue,
+// writing out what is complete once the queue is over repeatBuffer. Each
+// batch gets its own read id, so that OutputRepeats can still join a repeat
+// with the next batch's (the first period of a repeat can reach back over
+// the end of the one before).
+void Ultra::DeliverRepeats(std::vector<RepeatRegion *> &repeats) {
+  if (repeats.empty())
+    return;
+  ++activeReadID;
+  for (auto r : repeats)
+    r->readID = activeReadID;
   outRepeats.insert(outRepeats.end(), repeats.begin(), repeats.end());
   repeats.clear();
-  smallestReadID = activeReadID;
-
   if (outRepeats.size() > repeatBuffer &&
-      !this->settings->disable_streaming_out) {
+      !this->settings->disable_streaming_out)
     OutputRepeats();
-  }
 }
 
-// Finds the repeats of one window with the model and splitter of uth. Safe to
-// run on several threads at once, each with its own uthread.
-void Ultra::FindRepeatsInWindow(SequenceWindow *sequence, uthread *uth,
-                                std::vector<RepeatRegion *> &repeats) {
-
-  int sleng = (int)sequence->length + (int)sequence->overlap;
-
-  UModel *model = uth->model;
-  model->matrix->RestartMatrix();
-
-  for (int i = 0; i < sleng; ++i) {
-    model->CalculateCurrentColumn(sequence, i);
-  }
-  model->CalculateCurrentColumnWithoutEmission();
-
-  model->matrix->CalculateTraceback(model->matrix->previousColumnIndex);
-  int i = 0;
-  RepeatRegion *r = GetNextRepeat(sequence, model->matrix, &i);
-
-  while (r != nullptr) {
-
-    if (storeTraceAndSequence) {
-      r->StoreSequence(sequence);
-      r->StoreTraceback(model->matrix);
-      r->StoreScores(model->matrix);
-
-      r->GetLogoNumbers();
-    }
-    int splitWindow = std::max(r->repeatPeriod * settings->split_depth,
-                               settings->min_split_window);
-    if (r->repeatPeriod <= settings->max_split) {
-      if (r->repeatLength > 2 * splitWindow) {
-        r->splits = uth->splitter->SplitsForRegion(r, splitWindow,
-                                                   settings->split_threshold);
-        r->consensi = uth->splitter->ConsensiForSplit(r, r->splits, 0.65);
-        ValidateSplits(r->consensi, r->splits, 0.85);
-      } else {
-        r->splits = new std::vector<int>;
-        r->consensi = new std::vector<std::string>;
-        r->consensi->push_back(r->string_consensus);
+// One thread: a single SequenceStream fed every reader window in file
+// order. Several: StreamScheduler.
+void Ultra::AnalyzeFileStreaming() {
+  if (numberOfThreads > 1) {
+    StreamScheduler scheduler(this);
+    scheduler.Run();
+    streamStats += scheduler.Stats();
+  } else {
+    SequenceStream stream(this, threads[0]);
+    bool active = false;
+    unsigned long seqID = 0;
+    std::vector<RepeatRegion *> repeats;
+    SequenceWindow *w = GetSequenceWindow(nullptr);
+    while (w != nullptr || !reader->DoneReadingFile()) {
+      if (w != nullptr) {
+        if (!active || w->seqID != seqID) {
+          if (active)
+            stream.End();
+          stream.Begin(w->sequenceName, w->seqID, w->start);
+          seqID = w->seqID;
+          active = true;
+        }
+        stream.Feed(w->seq, w->length);
+        stream.TakeRepeats(repeats);
+        DeliverRepeats(repeats);
       }
+      w = GetSequenceWindow(w);
     }
-
-    repeats.push_back(r);
-    r = GetNextRepeat(sequence, model->matrix, &i);
+    if (active)
+      stream.End();
+    stream.TakeRepeats(repeats);
+    DeliverRepeats(repeats);
+    streamStats += stream.Stats();
   }
+  if (streamStats.unresolved > 0)
+    fprintf(stderr,
+            "Warning: %llu kept paths of long repeats could not be matched; "
+            "please report this at "
+            "https://github.com/TravisWheelerLab/ULTRA/issues\n",
+            streamStats.unresolved);
+  if (settings->stream_stats)
+    streamStats.Print(stderr, numberOfThreads > 1);
 }
 
-// Sorts outRepeats, then joins and writes every repeat from windows more than
-// 3 reads back (all of them when flush, which also ends the writers).
+// Sorts outRepeats, then joins and writes every repeat from batches more
+// than JOIN_READS back (all of them when flush, which also ends the
+// writers).
 void Ultra::OutputRepeats(bool flush) {
 
   if (!flush && settings->disable_streaming_out)
     return;
-  // Repeats from windows at least this far on may still be joined with the
-  // next windows' repeats, so they wait.
-  unsigned long long maxReadID = SmallestReadID();
-  maxReadID = maxReadID > 3 ? maxReadID - 3 : 0;
+  // Repeats from batches at least this far on may still be joined with the
+  // next batches' repeats, so they wait.
+  unsigned long long maxReadID = activeReadID;
+  maxReadID = maxReadID > JOIN_READS ? maxReadID - JOIN_READS : 0;
 
   if (flush) {
-    // Everything is written. (ULTRA 1.2 used 100,000,000 here, which dropped
-    // every repeat from a later window.)
+    // Everything is written.
     maxReadID = ULLONG_MAX;
   }
 
@@ -345,7 +182,7 @@ void Ultra::OutputRepeats(bool flush) {
 
     outRepeats.pop_back();
 
-    // Check if we need to correct overlap
+    // Join r with its continuations
     while (!outRepeats.empty()) {
       if (outRepeats.back()->readID >= maxReadID) {
         outRepeats.push_back(r);
@@ -355,9 +192,8 @@ void Ultra::OutputRepeats(bool flush) {
       // The repeat to join r with: the next one if it overlaps r with the
       // same period. Otherwise the first later one that still starts within
       // r and has r's period: a repeat of another period found inside r,
-      // such as a microsatellite in a satellite's unit, sorts between r and
-      // its continuation from the next window and kept the two from being
-      // joined, so they were written as two overlapping records.
+      // such as a microsatellite in a satellite's unit, can sort between r
+      // and its continuation from the next batch.
       long take = -1;
       if (repeats_overlap(r, outRepeats.back())) {
         take = (long)outRepeats.size() - 1;
@@ -406,12 +242,12 @@ void Ultra::OutputRepeats(bool flush) {
       writer->EndWriter();
   }
 
-  // A write error (a full disk, say) used to go unnoticed. A closed pipe
-  // ends the program with SIGPIPE before this, as before.
+  // A write error (a full disk, say) ends the run. A closed pipe ends it
+  // with SIGPIPE before this.
   for (auto out : outs) {
     if (fflush(out) != 0 || ferror(out)) {
       fprintf(stderr, "Error writing output: %s\n", strerror(errno));
-      exit(-1);
+      exit(1);
     }
   }
 }
@@ -491,7 +327,7 @@ Ultra::Ultra(Settings *s) {
         if (out == NULL) {
           fprintf(stderr, "Unable to open output file %s\n",
                   ultra_path.c_str());
-          exit(-1);
+          exit(1);
         }
         outs.push_back(out);
         writers.push_back(new TabFileWriter());
@@ -502,7 +338,7 @@ Ultra::Ultra(Settings *s) {
         FILE *out = fopen(json_path.c_str(), "w");
         if (out == NULL) {
           fprintf(stderr, "Unable to open output file %s\n", json_path.c_str());
-          exit(-1);
+          exit(1);
         }
         outs.push_back(out);
         writers.push_back(new JSONFileWriter());
@@ -513,7 +349,7 @@ Ultra::Ultra(Settings *s) {
         FILE *out = fopen(bed_path.c_str(), "w");
         if (out == NULL) {
           fprintf(stderr, "Unable to open output file %s\n", bed_path.c_str());
-          exit(-1);
+          exit(1);
         }
         outs.push_back(out);
         writers.push_back(new BEDFileWriter());
@@ -525,7 +361,7 @@ Ultra::Ultra(Settings *s) {
       if (out == NULL) {
         fprintf(stderr, "Unable to open output file %s\n",
                 settings->out_file.c_str());
-        exit(-1);
+        exit(1);
       }
       outs.push_back(out);
       if (settings->ultra_out)
@@ -542,7 +378,7 @@ Ultra::Ultra(Settings *s) {
       if (settings_out == NULL) {
         fprintf(stderr, "Unable to open settings output file %s\n",
                 settings_file_path.c_str());
-        exit(-1);
+        exit(1);
       }
     }
 
@@ -558,41 +394,27 @@ Ultra::Ultra(Settings *s) {
 
   numberOfThreads = settings->threads;
   scoreThreshold = settings->min_score;
-  outputReadID = settings->show_wid;
-  outputRepeatSequence = settings->show_seq;
-
-  passID = 0;
   if (!settings->run_without_reader) {
-    reader = new FileReader(settings->in_file, settings->windows,
-                            settings->window_size, settings->overlap,
-                            false);
+    const unsigned long readSize = settings->stream_read_window();
+    const int readWindows =
+        (int)std::min<long long>(settings->stream_pool_windows(), INT_MAX);
+    reader = new FileReader(settings->in_file, readWindows, readSize, false);
     reader->fastaReader->shuffle = shuffleSequence;
   }
 
-  int leng = settings->window_size + (settings->overlap + 2);
-  storeTraceAndSequence = true;
-  if (settings->max_split > 0) {
-    storeTraceAndSequence = true;
-  }
-
-  if (settings->show_logo_nums) {
-    storeTraceAndSequence = true;
-  }
-
-  // printf("Creating threads.\n");
+  // SequenceStream holds matrix_buffer symbols in a matrix of 3 more columns
+  // (see its constructor)
+  const int matrixLength = (int)(settings->matrix_buffer + 3);
   for (int i = 0; i < numberOfThreads; ++i) {
-    // We now are making the v_maxPeriod setting more intuitive, by adding 1 to
-    // it. This makes a v_maxPeriod of 10 able to detect repeats of length 10.
+    // Orders are 1..maxPeriod - 1, so -p P needs maxPeriod = P + 1.
     UModel *mod = new UModel(settings->max_period + 1, settings->max_insert,
-                             settings->max_delete, leng + 1);
+                             settings->max_delete, matrixLength);
 
     mod->periodDecay = settings->period_decay;
 
     mod->SetMatchProbabilities(settings->match_probability);
     mod->SetATCGProbabilities(settings->a_freq, settings->t_freq,
                               settings->c_freq, settings->g_freq);
-
-    // printf(mod->backgroundProbabilties)
 
     mod->tp_zeroToMatch = settings->transition_nr;
     mod->tp_matchToZero = settings->transition_rn;
@@ -626,7 +448,6 @@ Ultra::Ultra(Settings *s) {
     reader->multithread = false;
     reader->fastaReader->multithread = false;
   }
-  multithreading = numberOfThreads > 1;
 }
 
 Ultra::~Ultra() {
@@ -653,19 +474,19 @@ Ultra::~Ultra() {
   masks_for_seq.clear();
 
   for (auto val : outRepeats) {
-    delete val; // pair.second is a std::vector<mregion> *
+    delete val;
   }
   outRepeats.clear();
 
   for (auto val : models) {
-    delete val; // pair.second is a std::vector<mregion> *
+    delete val;
   }
   models.clear();
 
   for (auto val : threads) {
     val->splitter->DeallocSplitWindow();
     delete val->splitter;
-    delete val; // pair.second is a std::vector<mregion> *
+    delete val;
   }
   threads.clear();
 }
@@ -675,5 +496,13 @@ bool CompareRepeatOrder::operator()(RepeatRegion *lhs, RepeatRegion *rhs) {
     return lhs->sequenceID > rhs->sequenceID;
   }
 
-  return lhs->sequenceStart > rhs->sequenceStart;
+  if (lhs->sequenceStart != rhs->sequenceStart)
+    return lhs->sequenceStart > rhs->sequenceStart;
+  // A total order, so that repeats with the same start are written in the
+  // same order however the input was cut into batches (threads)
+  if (lhs->repeatLength != rhs->repeatLength)
+    return lhs->repeatLength > rhs->repeatLength;
+  if (lhs->repeatPeriod != rhs->repeatPeriod)
+    return lhs->repeatPeriod > rhs->repeatPeriod;
+  return lhs->regionScore > rhs->regionScore;
 }

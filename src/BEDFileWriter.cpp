@@ -14,7 +14,8 @@ void BEDFileWriter::InitializeWriter(Ultra *ultra, FILE *out_file) {
 
 void BEDFileWriter::WriteRepeat(RepeatRegion *repeat) {
 
-  // We need a better behavior here - check with Travis
+  // The name ends at its first character outside [A-Za-z0-9-_.:*#]
+  // (TODO: decide how to handle such names)
   std::string name = repeat->sequenceName;
   for (int i = 0; i < name.size(); ++i) {
     if ((name[i] >= 'a' && name[i] <= 'z') ||
@@ -31,11 +32,11 @@ void BEDFileWriter::WriteRepeat(RepeatRegion *repeat) {
     }
   }
 
-  // Columns 1 (name) 2(start) 3 (end)
+  // Columns: name, start, end
   fprintf(out, "%s\t%lu\t%lu", name.c_str(), repeat->sequenceStart,
           repeat->sequenceStart + repeat->repeatLength);
 
-  // We need to decide what to do with the overall sequence
+  // The consensus, or the period when it is not shown
 
   std::string rep_con = std::to_string(repeat->repeatPeriod);
   if (owner->settings->max_consensus_period >= repeat->repeatPeriod &&

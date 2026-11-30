@@ -15,7 +15,6 @@ class FileReader {
 public:
   int maxWindows;
   unsigned long maxSeqLength;
-  unsigned long maxOverlapLength;
 
   bool multithread = true;
   file_type format = UNKNOWN;
@@ -38,11 +37,7 @@ public:
   void SetIsReading(bool value);
 
   FileReader(std::string FASTAFilePath, int maxWindows,
-             unsigned long maxSeqLength, unsigned long maxOverlapLength,
-             bool multithread);
-
-  FileReader(std::string JSONFilePath, unsigned long maxSeqLength,
-             unsigned long maxOverlapLength, bool multithread);
+             unsigned long maxSeqLength, bool multithread);
   ~FileReader();
 };
 

@@ -7,12 +7,14 @@
 #include "RepeatSplitter.hpp"
 #include <algorithm>
 #include <vector>
+
 // The indel test compares two periods of bases, and at least this many.
 #define INDEL_TEST_MIN_BASES 12
-// Added to the agreement score of the indel test for a base that equals the
-// first copy's base in its column. A matching base counts the same in the
-// logo.
-#define INDEL_TEST_FIRST_COPY_WEIGHT 4
+// What a base that equals the base the model aligned it to in the previous
+// copy counts in its column of the logo (any other base counts 1). The
+// indel test adds the same for a base that equals the first copy's base in
+// its column.
+#define LOGO_MATCH_WEIGHT 4
 
 // Scores for aligning a repeat to its consensus, and how many times the
 // alignment is repeated with the consensus it produced. In a simulation of
@@ -73,11 +75,11 @@ void RepeatRegion::CreateLogo(SequenceWindow *window, UMatrix *matrix) {
 }
 
 // One walk along the matrix traceback from windowStart, comparing each base
-// with the base the model aligned it to in the previous copy. A matching base
-// counts 4 in its column of the logo and any other base counts 1. testIndels
-// turns on the indel test described at CreateLogo. When outEvents is not
-// null it receives the substitutions, insertions and deletions at each
-// position of the repeat (3 counts per position).
+// with the base the model aligned it to in the previous copy (see
+// LOGO_MATCH_WEIGHT). testIndels turns on the indel test described at
+// CreateLogo. When outEvents is not null it receives the substitutions,
+// insertions and deletions at each position of the repeat (3 counts per
+// position).
 void RepeatRegion::WalkLogo(SequenceWindow *window, UMatrix *matrix,
                             bool testIndels, std::vector<int> &outLogo,
                             int &outMismatches, int &outInsertions,
@@ -86,7 +88,7 @@ void RepeatRegion::WalkLogo(SequenceWindow *window, UMatrix *matrix,
   const long period = repeatPeriod;
   const unsigned long periodU = (unsigned long)(long)repeatPeriod;
   const symbol *seq = window->seq;
-  const unsigned long seqCap = window->maxLength + window->maxOverlap + 1;
+  const unsigned long seqCap = window->maxLength + 1;
   const unsigned long repeatEnd = windowStart + repeatLength;
 
   std::vector<int> lg((size_t)repeatPeriod * NUM_SYMBOLS, 0);
@@ -107,7 +109,7 @@ void RepeatRegion::WalkLogo(SequenceWindow *window, UMatrix *matrix,
   unsigned long fplace = periodU + windowStart;
   unsigned long bplace = windowStart;
 
-  unsigned long winLen = window->length + window->overlap;
+  unsigned long winLen = window->length;
   if (endpoint > winLen)
     endpoint = winLen;
 
@@ -133,7 +135,7 @@ void RepeatRegion::WalkLogo(SequenceWindow *window, UMatrix *matrix,
       int sym = seq[pos];
       score += lg[col * NUM_SYMBOLS + sym];
       if (seq[windowStart + col] == sym)
-        score += INDEL_TEST_FIRST_COPY_WEIGHT;
+        score += LOGO_MATCH_WEIGHT;
     }
     return score;
   };
@@ -216,7 +218,7 @@ void RepeatRegion::WalkLogo(SequenceWindow *window, UMatrix *matrix,
       note(fplace, 0, 1);
       lg[p * NUM_SYMBOLS + s] += 1;
     } else {
-      lg[p * NUM_SYMBOLS + s] += 4;
+      lg[p * NUM_SYMBOLS + s] += LOGO_MATCH_WEIGHT;
     }
 
     ++p;
@@ -250,7 +252,7 @@ std::vector<int> RepeatRegion::RealignLogo(const std::vector<int> &logo,
   std::vector<int> newLogo(logo.size(), 0);
   size_t period = repeatPeriod > 0 ? (size_t)repeatPeriod : 0;
   size_t start = windowStart;
-  size_t seqCap = window->maxLength + window->maxOverlap + 1;
+  size_t seqCap = window->maxLength + 1;
   size_t n = start < seqCap ? std::min((size_t)repeatLength, seqCap - start) : 0;
   if (period == 0 || n == 0)
     return newLogo;
@@ -269,35 +271,45 @@ std::vector<int> RepeatRegion::RealignLogo(const std::vector<int> &logo,
     consensus[j] = best;
   }
 
-  std::vector<unsigned char> traceback(n * period, DIAGONAL);
+  // The score of a base in each column, by symbol
+  std::vector<int> columnScore((size_t)NUM_SYMBOLS * period);
+  for (int t = 0; t < NUM_SYMBOLS; ++t)
+    for (size_t j = 0; j < period; ++j)
+      columnScore[t * period + j] = t == N_UNK          ? 0
+                                    : t == consensus[j] ? REALIGN_MATCH
+                                                        : REALIGN_MISMATCH;
+
+  std::vector<unsigned char> traceback(n * period);
   std::vector<int> prev(period, 0);
   std::vector<int> cur(period, 0);
   for (size_t i = 0; i < n; ++i) {
-    int sym = seq[start + i];
+    const int *score = &columnScore[(size_t)seq[start + i] * period];
     unsigned char *moves = &traceback[i * period];
-    for (size_t j = 0; j < period; ++j) {
-      size_t before = (j + period - 1) % period;
-      int diagonal = prev[before] + (sym == N_UNK               ? 0
-                                     : sym == consensus[j]      ? REALIGN_MATCH
-                                                                : REALIGN_MISMATCH);
-      int inserted = prev[j] + REALIGN_GAP;
-      if (diagonal >= inserted) {
-        cur[j] = diagonal;
-        moves[j] = DIAGONAL;
-      } else {
-        cur[j] = inserted;
-        moves[j] = INSERTED_BASE;
-      }
+    // Column j comes after column j - 1, and column 0 after the last
+    {
+      const int diagonal = prev[period - 1] + score[0];
+      const int inserted = prev[0] + REALIGN_GAP;
+      cur[0] = diagonal >= inserted ? diagonal : inserted;
+      moves[0] = diagonal >= inserted ? DIAGONAL : INSERTED_BASE;
+    }
+    for (size_t j = 1; j < period; ++j) {
+      const int diagonal = prev[j - 1] + score[j];
+      const int inserted = prev[j] + REALIGN_GAP;
+      cur[j] = diagonal >= inserted ? diagonal : inserted;
+      moves[j] = diagonal >= inserted ? DIAGONAL : INSERTED_BASE;
     }
     // A run of skipped columns may pass from the last column to column 0, so
-    // the row is swept twice.
+    // the row is swept twice. The second sweep stops at the first column it
+    // leaves as it is: every later one then reads what the first sweep did.
     for (int sweep = 0; sweep < 2; ++sweep) {
       for (size_t j = 0; j < period; ++j) {
-        size_t before = (j + period - 1) % period;
+        size_t before = j == 0 ? period - 1 : j - 1;
         int skipped = cur[before] + REALIGN_GAP;
         if (skipped > cur[j]) {
           cur[j] = skipped;
           moves[j] = SKIPPED_COLUMN;
+        } else if (sweep == 1) {
+          break;
         }
       }
     }
@@ -375,7 +387,7 @@ void RepeatRegion::CreateLogoWithoutMatrix() {
     }
 
     else if (traceback[i] == 'I') {
-      // Do nothing
+      // Insertions are not counted
     }
 
     else if (traceback[i] == 'D') {
@@ -435,9 +447,6 @@ RepeatRegion::RepeatRegion() {
   mismatches = 0;
   insertions = 0;
   deletions = 0;
-
-  winOverlapSize = 0;
-  overlapCorrection = OC_NONE;
 
   scores = NULL;
   logoNumbers = NULL;
@@ -522,7 +531,6 @@ std::string RepeatRegion::GetConsensus() {
   for (int i = 0; i < repeatPeriod; ++i) {
     con.push_back(CharForSymbol(consensus[i]));
   }
-  // con[repeatPeriod] = '\0';
   return con;
 }
 
@@ -545,12 +553,10 @@ void RepeatRegion::StoreTraceback(UMatrix *matrix) {
 
     else if (c.type == CT_DELETION) {
       i += c.indelNumber - 1;
-      // traceback[traceback.length() - 1] = 'D';
       traceback.push_back('D');
       for (int j = 1; j < c.indelNumber; ++j) {
         traceback.push_back('D');
       }
-      // traceback.push_back('.');
     }
 
     else {
@@ -866,12 +872,9 @@ RepeatRegion *RepeatRegion::SubRepeat(int start, int length) {
   region->sequenceID = sequenceID;
   region->readID = readID;
 
-  region->winOverlapSize = winOverlapSize;
-  region->winTotalLength = winTotalLength;
-
   region->combinedRepeat = combinedRepeat;
 
-  // Don't know if I should add start to falseStart...
+  // TODO: should start be added to falseStart?
   region->falseStart = falseStart;
 
   region->windowStart = windowStart + start;
@@ -881,7 +884,7 @@ RepeatRegion *RepeatRegion::SubRepeat(int start, int length) {
 
   region->repeatPeriod = repeatPeriod;
 
-  // Add real score capabilities at some point...
+  // TODO: the score is the sub-repeat's share by length, not its own score
   float scorePerSymbol = regionScore / ((float)repeatLength);
 
   region->startScore = startScore + (scorePerSymbol * ((float)start));
@@ -904,7 +907,7 @@ RepeatRegion *GetNextRepeat(SequenceWindow *window, UMatrix *matrix, int *pos) {
   bool foundRepeat = false;
   int i;
 
-  unsigned long seqLength = window->length + window->overlap;
+  unsigned long seqLength = window->length;
 
   RepeatRegion *region = nullptr;
 
@@ -921,8 +924,6 @@ RepeatRegion *GetNextRepeat(SequenceWindow *window, UMatrix *matrix, int *pos) {
     cell desc = matrix->cellDescriptions[row];
 
     region = new RepeatRegion();
-    region->winOverlapSize = window->overlap;
-    region->winTotalLength = window->length + window->overlap;
     region->sequenceName = window->sequenceName;
     region->sequenceID = window->seqID;
     region->readID = window->readID;
@@ -930,7 +931,7 @@ RepeatRegion *GetNextRepeat(SequenceWindow *window, UMatrix *matrix, int *pos) {
 
     region->windowStart = i - region->repeatPeriod - 1;
     region->sequenceStart =
-        window->start + (i - window->overlap - region->repeatPeriod) - 1;
+        window->start + (i - region->repeatPeriod) - 1;
 
     region->startScore = matrix->ScoreAt(i, row);
 
@@ -1048,14 +1049,10 @@ RepeatRegion *joint_repeat_region(RepeatRegion *r1, RepeatRegion *r2) {
   joint_rep->sequenceName = r1->sequenceName;
   joint_rep->sequenceID = r1->sequenceID;
   joint_rep->readID = r1->readID;
-  joint_rep->winOverlapSize = r1->winOverlapSize;
-  joint_rep->winTotalLength = r1->winTotalLength;
 
   joint_rep->combinedRepeat = true;
 
   joint_rep->repeatPeriod = r1->repeatPeriod;
-
-  joint_rep->overlapCorrection = r1->overlapCorrection + 1;
 
   // We have to join ->sequence
   if (!r1->sequence.empty() && !r2->sequence.empty()) {
@@ -1107,8 +1104,7 @@ RepeatRegion *joint_repeat_region(RepeatRegion *r1, RepeatRegion *r2) {
     }
   }
 
-  // We have to join score
-  // Perform weighted average of scores
+  // Score: the average of the two, weighted by length
   float pct_seq1 = (float)s1_seq_len / (float)joint_rep->repeatLength;
   float pct_seq2 = 1.0 - pct_seq1;
 
@@ -1118,9 +1114,9 @@ RepeatRegion *joint_repeat_region(RepeatRegion *r1, RepeatRegion *r2) {
   // When both regions were counted and scored, the joined region is r1
   // extended by the part of r2 past r1's end: its counts are r1's plus r2's
   // events there, and its score is r1's plus r2's per-position score changes
-  // there. (The weighted average above, which stays for regions without
-  // them, gave a repeat that crosses a window boundary about half its score
-  // and no substitutions, insertions or deletions.)
+  // there. (The weighted average above, used for regions without them,
+  // would give a repeat joined across a boundary about half its score and
+  // no substitutions, insertions or deletions.)
   if (!r1->events.empty() && !r2->events.empty() && r2->scores != nullptr) {
     unsigned long r1End = r1->sequenceStart + r1->repeatLength;
     size_t past =
@@ -1142,10 +1138,8 @@ RepeatRegion *joint_repeat_region(RepeatRegion *r1, RepeatRegion *r2) {
     joint_rep->regionScore = score;
   }
 
-  // Join splits
-  // Right now we do this lazily by combining split vectors
-  // A better way of doing this is to join the logo nums
-  // and then pass it through
+  // Join splits by combining the split vectors (joining the logo numbers
+  // and splitting the result again would be more exact)
 
   // r2 adds nothing, so the splits of r1 stand
   if (r2_inside) {

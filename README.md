@@ -23,19 +23,19 @@ A list of all flags and options can be seen with `ultra -h`. To annotate tandem 
 ultra examples/example_1.fa
 ```
 
-The above command will cause ULTRA to output (to stdout) the settings used by ULTRA followed by a TSV formatted annotation of the repeats found within `examples/example_1.fa`.
+The above command will cause ULTRA to output (to stdout) the settings used by ULTRA followed by a TSV formatted annotation of the repeats found within `examples/example_1.fa`. ULTRA also prints an estimate of the memory it needs to stderr.
 ULTRA annotations can be directed to an output file using the `-o <output file path>` option. For example:
 
 ```
-ultra -o examples/example_1_ultra.tsv examples/at_repeat.fa
+ultra -o examples/example_1_ultra.tsv examples/example_1.fa
 ```
 
 Running this command will result in two files, `examples/example_1_ultra.tsv` (containing the repeat annotations) and `examples/example_1_ultra.tsv.settings` (containing the ULTRA settings used). ULTRA's default TSV format consists of a header row followed by one row per annotated tandem repeat. Looking inside `examples/example_1_ultra.tsv` we find:
 ```
 SeqID Start End Period  Score Consensus #Subrepeats SubrepeatStarts SubrepeatConsensi
-Rand_seq_1  447 592 2 175.659958  AT  2 0,81  AT,CG
-Rand_seq_1  859 920 4 49.729370 AGGC  1 0 AGGC
-Rand_seq_1  1104  1167  3 71.850250 AGT 1 0 AGT
+Rand_seq_1  447 592 2 175.659943  AT  2 0,81  AT,CG
+Rand_seq_1  859 920 4 49.481125 AGGC  1 0 AGGC
+Rand_seq_1  1104  1167  3 71.850235 AGT 1 0 AGT
 
 ```
 Columns 1-6 (`SeqID`, `Start`, `End`, `Period`, `Score`, and `Consensus`) describe the overall repetitive region. Columns 7-9 (`#Subrepeats`, `SubrepeatStarts`, and `SubrepeatConsensi`) describe changes in repetitive pattern. Running ULTRA with the `--show_seq` flag will result in an additional column, `Sequence`, that contains the complete repetitive sequence.
@@ -45,9 +45,9 @@ The second and third repeats (AGGC and AGT respectively) have no changes in repe
 ULTRA can be used to mask repeats with the `--mask <masked output path>` option. For example:
 
 ```
-ultra --mask examples/example_1_masked.fa -o examples/example_1_ultra.tsv examples/at_repeat.fa
+ultra --mask examples/example_1_masked.fa -o examples/example_1_ultra.tsv examples/example_1.fa
 ```
-By default ULTRA will use lower-case masking, although ULTRA will use N-masking if supplied with the `--nmask` flag.
+By default ULTRA will use lower-case masking, although ULTRA will replace repeats with `n` if supplied with the `--nmask` flag.
 
 </details>
 
@@ -62,7 +62,7 @@ By default ULTRA will use lower-case masking, although ULTRA will use N-masking 
 
 ```
 SeqID Start End Period  Score Consensus #Subrepeats SubrepeatStarts SubrepeatConsensi
-period_1000_repeat  0 17999 1000  22938.433594  AAAATCCATACCGCTCATTCACCAGGCTGCGAAGCCTACACTGGTATATGAATCCGAGCTGGAGCAGGGCCCCTAAAATTCGGAGTCGTAGGTGCTCAATACTCCAATCGGTTTTCTCGTGCACCACCGCGGGTGGCTGACAGGGGTTTGACATCGAGAGGCAAGGCAGTTCCGGGCTGAAAGTAGCGCCGGGTAAGGTACGCGCCCGGTATGGCGGGGCCATGGGGCCAATACAGAGGCTGCGCCCTCACTCGGGTGGACGGAAACGCAGAACTATGGTTACTCCTTGGATACGTGAAACGTGTCCCACGGTAGCCCAAGGACTCGGGAGTCTATCACCCCTAGGGCCCATTCCCGGATATAGACGCCAGGTTGAATCCGCATTTGGAGGTACGGTGGATCAGTCTGGGTGGGGCGCGCCCCACTTATACCCTGCGCAGGCTGGACCGAGGGCCGCAAGATGCGACGGTGCACAAGTAGTTGACGACAGACCGTCGTGTTTTCATTACGGTACCAGGATCTTCGGGCCGAGTCAATCAAGCTCGGATTGCGGTGTCTACCGTTAGATCATACCCAACGCCGCAGAGGTGACACGGCGCCGATGGGTACCGGACTTTGGGTCGGCCGCAGTTCGGCAGGGGAGAGGCCCTGCGGCGCGCTTCACTCTGTATGTGCAACGTGCCCAAGTGGCGCCAGGCAGGTCTCAGCCGGTTCCTGCGTCAGCTCGAGGCTGGGCGCGGGAGCTGATCGAACATGGGCCGGGGGCCTCGAACCGTCGAGGACCCCATAGTACCCCGGGCACCAAGTAGGGCAGCCTATAGCCTGAAGCAGTACCGTTTCAGGGGGGGAGCCCTCATGGTCTCCTCTACTGATGACTCAACACGCCAGGGGCGTGAAGCCGGTTCCTTCGGTGGTTATAGATCAAAGGCTCAGAGTGCGGTCTGGAGCGCCCATCTAGCGGCACGCGTCTCGATTGCTCGGTCGCCCTTCACACTCCGCG  1 0 AAAATCCATACCGCTCATTCACCAGGCTGCGAAGCCTACACTGGTATATGAATCCGAGCTGGAGCAGGGCCCCTAAAATTCGGAGTCGTAGGTGCTCAATACTCCAATCGGTTTTCTCGTGCACCACCGCGGGTGGCTGACAGGGGTTTGACATCGAGAGGCAAGGCAGTTCCGGGCTGAAAGTAGCGCCGGGTAAGGTACGCGCCCGGTATGGCGGGGCCATGGGGCCAATACAGAGGCTGCGCCCTCACTCGGGTGGACGGAAACGCAGAACTATGGTTACTCCTTGGATACGTGAAACGTGTCCCACGGTAGCCCAAGGACTCGGGAGTCTATCACCCCTAGGGCCCATTCCCGGATATAGACGCCAGGTTGAATCCGCATTTGGAGGTACGGTGGATCAGTCTGGGTGGGGCGCGCCCCACTTATACCCTGCGCAGGCTGGACCGAGGGCCGCAAGATGCGACGGTGCACAAGTAGTTGACGACAGACCGTCGTGTTTTCATTACGGTACCAGGATCTTCGGGCCGAGTCAATCAAGCTCGGATTGCGGTGTCTACCGTTAGATCATACCCAACGCCGCAGAGGTGACACGGCGCCGATGGGTACCGGACTTTGGGTCGGCCGCAGTTCGGCAGGGGAGAGGCCCTGCGGCGCGCTTCACTCTGTATGTGCAACGTGCCCAAGTGGCGCCAGGCAGGTCTCAGCCGGTTCCTGCGTCAGCTCGAGGCTGGGCGCGGGAGCTGATCGAACATGGGCCGGGGGCCTCGAACCGTCGAGGACCCCATAGTACCCCGGGCACCAAGTAGGGCAGCCTATAGCCTGAAGCAGTACCGTTTCAGGGGGGGAGCCCTCATGGTCTCCTCTACTGATGACTCAACACGCCAGGGGCGTGAAGCCGGTTCCTTCGGTGGTTATAGATCAAAGGCTCAGAGTGCGGTCTGGAGCGCCCATCTAGCGGCACGCGTCTCGATTGCTCGGTCGCCCTTCACACTCCGCG
+period_1000_repeat  0 18000 1000  22939.781250  AAAATCCATACCGCTCATTCACCAGGCTGCGAAGCCTACACTGGTATATGAATCCGAGCTGGAGCAGGGCCCCTAAAATTCGGAGTCGTAGGTGCTCAATACTCCAATCGGTTTTCTCGTGCACCACCGCGGGTGGCTGACAGGGGTTTGACATCGAGAGGCAAGGCAGTTCCGGGCTGAAAGTAGCGCCGGGTAAGGTACGCGCCCGGTATGGCGGGGCCATGGGGCCAATACAGAGGCTGCGCCCTCACTCGGGTGGACGGAAACGCAGAACTATGGTTACTCCTTGGATACGTGAAACGTGTCCCACGGTAGCCCAAGGACTCGGGAGTCTATCACCCCTAGGGCCCATTCCCGGATATAGACGCCAGGTTGAATCCGCATTTGGAGGTACGGTGGATCAGTCTGGGTGGGGCGCGCCCCACTTATACCCTGCGCAGGCTGGACCGAGGGCCGCAAGATGCGACGGTGCACAAGTAGTTGACGACAGACCGTCGTGTTTTCATTACGGTACCAGGATCTTCGGGCCGAGTCAATCAAGCTCGGATTGCGGTGTCTACCGTTAGATCATACCCAACGCCGCAGAGGTGACACGGCGCCGATGGGTACCGGACTTTGGGTCGGCCGCAGTTCGGCAGGGGAGAGGCCCTGCGGCGCGCTTCACTCTGTATGTGCAACGTGCCCAAGTGGCGCCAGGCAGGTCTCAGCCGGTTCCTGCGTCAGCTCGAGGCTGGGCGCGGGAGCTGATCGAACATGGGCCGGGGGCCTCGAACCGTCGAGGACCCCATAGTACCCCGGGCACCAAGTAGGGCAGCCTATAGCCTGAAGCAGTACCGTTTCAGGGGGGGAGCCCTCATGGTCTCCTCTACTGATGACTCAACACGCCAGGGGCGTGAAGCCGGTTCCTTCGGTGGTTATAGATCAAAGGCTCAGAGTGCGGTCTGGAGCGCCCATCTAGCGGCACGCGTCTCGATTGCTCGGTCGCCCTTCACACTCCGCG  1 0 AAAATCCATACCGCTCATTCACCAGGCTGCGAAGCCTACACTGGTATATGAATCCGAGCTGGAGCAGGGCCCCTAAAATTCGGAGTCGTAGGTGCTCAATACTCCAATCGGTTTTCTCGTGCACCACCGCGGGTGGCTGACAGGGGTTTGACATCGAGAGGCAAGGCAGTTCCGGGCTGAAAGTAGCGCCGGGTAAGGTACGCGCCCGGTATGGCGGGGCCATGGGGCCAATACAGAGGCTGCGCCCTCACTCGGGTGGACGGAAACGCAGAACTATGGTTACTCCTTGGATACGTGAAACGTGTCCCACGGTAGCCCAAGGACTCGGGAGTCTATCACCCCTAGGGCCCATTCCCGGATATAGACGCCAGGTTGAATCCGCATTTGGAGGTACGGTGGATCAGTCTGGGTGGGGCGCGCCCCACTTATACCCTGCGCAGGCTGGACCGAGGGCCGCAAGATGCGACGGTGCACAAGTAGTTGACGACAGACCGTCGTGTTTTCATTACGGTACCAGGATCTTCGGGCCGAGTCAATCAAGCTCGGATTGCGGTGTCTACCGTTAGATCATACCCAACGCCGCAGAGGTGACACGGCGCCGATGGGTACCGGACTTTGGGTCGGCCGCAGTTCGGCAGGGGAGAGGCCCTGCGGCGCGCTTCACTCTGTATGTGCAACGTGCCCAAGTGGCGCCAGGCAGGTCTCAGCCGGTTCCTGCGTCAGCTCGAGGCTGGGCGCGGGAGCTGATCGAACATGGGCCGGGGGCCTCGAACCGTCGAGGACCCCATAGTACCCCGGGCACCAAGTAGGGCAGCCTATAGCCTGAAGCAGTACCGTTTCAGGGGGGGAGCCCTCATGGTCTCCTCTACTGATGACTCAACACGCCAGGGGCGTGAAGCCGGTTCCTTCGGTGGTTATAGATCAAAGGCTCAGAGTGCGGTCTGGAGCGCCCATCTAGCGGCACGCGTCTCGATTGCTCGGTCGCCCTTCACACTCCGCG
 ```
 The large consensus can be cumbersome and some users may prefer ULTRA's output to not include consensus patterns for large repeats. Consensus patterns can be limited to smaller period repeats using the `--max_consensus <repetitive period>` option. For example:
 
@@ -73,7 +73,7 @@ ultra -o examples/example_2_ultra.tsv -p 1000 --max_consensus 10 examples/exampl
 results in the following output:
 ```
 SeqID Start End Period  Score Consensus #Subrepeats SubrepeatStarts SubrepeatConsensi
-period_1000_repeat  0 17999 1000  22938.433594  . 1 0 .
+period_1000_repeat  0 18000 1000  22939.781250  . 1 0 .
 ```
 </details>
 <details>
@@ -99,27 +99,39 @@ SeqID Start End Period  Score Consensus #Subrepeats SubrepeatStarts SubrepeatCon
 
 <details>
 <summary>Faster run configurations</summary>
-All of these examples use 8 threads (-t 8), although increasing the number of threads will generally improve performance up to around 80 threads. These examples also use fewer indel states (-i 3 -d 3); this greatly reduces runtime, although it does (very slightly) reduce sensitivity.
+
+These examples use 8 threads (-t 8) and fewer indel states (-i 3 -d 3); fewer indel states greatly reduce runtime, although they (very slightly) reduce sensitivity.
 
 ```
-# max period of 10, good if all you are interested in 
-# is STRs; this is much faster than fasTAN
-ultra --read_all -p 10 -t 8 -i 3 -d 3 -o <output file> <input file>
+# max period of 10, good if all you are interested in
+# is STRs
+ultra -p 10 -t 8 -i 3 -d 3 -o <output file> <input file>
 
-# max period of 100, this is slightly slower than tools like fasTAN
-ultra --read_all -p 100 -t 8 -i 3 -d 3 -o <output file> <input file>
+# max period of 100
+ultra -p 100 -t 8 -i 3 -d 3 -o <output file> <input file>
 
 # max period of 500 (a common max period when using TRF)
-ultra --read_all -p 500 -t 8 -i 3 -d 3 -o <output file> <input file>
+ultra -p 500 -t 8 -i 3 -d 3 -o <output file> <input file>
 
 # max period of 2000 -- this will be slow
 # You can speed things up with more threads
-# (80 threads will be able to annotate the human genome in a few hours)
-ultra --read_all -p 2000 -t 8 -i 2 -d 2 -o <output file> <input file>
+ultra -p 2000 -t 8 -i 2 -d 2 -o <output file> <input file>
 ```
+
+Memory grows with `-p` and `-t` (the last command needs about 11.5 GB); add `--mem` to a command to see what it needs.
 
 </details>
 
+<details>
+<summary>Changes since ULTRA 1.3</summary>
+
+ULTRA now reads each sequence as one continuous stream instead of overlapping windows.
+
+- `--win_size`, `--overlap`, `--windows` and `--show_wid` were removed, and `-r`/`--read_all` is ignored.
+- `--matrix_buffer` sets how many sequence positions of the model's matrix each thread keeps in memory. To see the memory a run needs without running it, add `--mem` to the command.
+- With `-t` above 1, results can differ slightly from run to run: scores in their last digits and, where two answers score almost the same, occasionally a repeat's boundary or period.
+
+</details>
 
 ## Output formats and tuning guide
 <details>
@@ -132,28 +144,29 @@ SeqID Start End Period  Score Consensus #Subrepeats SubrepeatStarts SubrepeatCon
 `SeqID` describes the SequenceID, `Start` describes the repeat starting location (starting with 0), `End` describes the ending location (total repeat length is `End` - `Start`), `Period` describes the repetitive period, `Score` gives the ULTRA score, `Consensus` gives the repetitive consensus, `#Subrepeats` describes the number of repetitive patterns found within the region, `SubrepeatStarts` contains a comma separated list of where subrepeats begin (the first will always be 0), `SubrepeatConsensi` contains a comma separated list of subrepeat consensus patterns. 
 
 Using `--pval` will cause the `Score` column to change to "`Score,PValue`".
-Using `--max_split -1` will remove the columns `#Subrepeats SubrepeatStarts SubrepeatConsensi` columns.
+Using `--max_split -1` will remove the columns `#Subrepeats SubrepeatStarts SubrepeatConsensi`.
 Using `--max_consensus -1` will remove the columns `Consensus SubrepeatConsensi`.
 Using `--show_seq` will include an additional `Sequence` column containing the complete repetitive sequence.
+Using `-c` (`--show_counts`) will add the columns `#copies #substitutions #insertions #deletions` after `Consensus`.
 </details>
 <details>
 <summary>JSON format</summary>
   
-Using ULTRA with `--json` will result in JSON formatted output. The JSON output will contain an objects with a `Repeats` array. Each object in the `Repeats` array will contain descriptive fields such as "Start", "Length",  "Period", "Score",  "Substitutions" (the number of mismatches), "Insertions" (the number of insertions), "Deletions" (the number of deletions), "Consensus", and additional fields depending on the specific settings being used. 
+Using ULTRA with `--json` will result in JSON formatted output. The JSON output will contain an object with a `Repeats` array. Each object in the `Repeats` array will contain descriptive fields such as "SequenceName", "Start", "Length", "Period", "Score" and "Consensus", and additional fields depending on the specific settings being used (for example, `-c` adds "Copies", "Substitutions" (the number of mismatches), "Insertions" and "Deletions").
 
-Repeats that contain subrepeats will have a "Subrepeats" array, each object in the array containing a "Start" field (that describes the subrepeat's starting location relative to the overall repeat), and a "Consensus" field.
+Repeats that contain subrepeats will have a "SubRepeats" array, each object in the array containing a "Start" field (that describes the subrepeat's starting location relative to the overall repeat), and a "Consensus" field.
 </details>
 <details>
 <summary>BED format</summary>
   
-Using ULTRA with `--bed`will result in a BED file with four columns (`Sequence ID`, `Start`, `End`,  `Consensus`).
+Using ULTRA with `--bed` will result in a BED file with four columns (`Sequence ID`, `Start`, `End`,  `Consensus`).
 </details>
 <details>
 <summary>Multiformat output</summary>
   
 When using the `-o <file path>` option for saving output it is possible to provide ULTRA with multiple output formats. For example:
 ```
-ultra  --tsv --json --bed -o examples/example_1_multi examples/at_repeat.fa
+ultra  --tsv --json --bed -o examples/example_1_multi examples/example_1.fa
 ```
 Running the above command will result in four output files: 
 ```
@@ -168,7 +181,7 @@ Note that when using multiple output formats ULTRA will automatically choose the
 <details>
   <summary>Tuning guide</summary>
   
-ULTRA's automatic parameter tuning (via `--tune`) can greatly improve annotation performance by testing several parameter sets and then using the parameter set that achieved the highest coverage within some threshold of estimated false discovery rate (by default 0.05, and adjusted with `--tune_fdr <fdr threshold>`) . By default `--tune` will test 18 parameter sets, `--tune_medium` will test 40 parameter sets, and `--tune_large` will test 252 parameter sets.  Each parameter contains different emission probabilities and transition probabilities, but does not affect the repeat period. By default tuning will disable indel states in order to decrease the overall runtime. Best tuning performance will be achieved by tuning with indel states, using the `--tune_indel` flag. 
+ULTRA's automatic parameter tuning (via `--tune`) can greatly improve annotation performance by testing several parameter sets and then using the parameter set that achieved the highest coverage within some threshold of estimated false discovery rate (by default 0.05, and adjusted with `--tune_fdr <fdr threshold>`). By default `--tune` will test 18 parameter sets, `--tune_medium` will test 40 parameter sets, and `--tune_large` will test 252 parameter sets.  Each parameter set contains different emission probabilities and transition probabilities, but does not affect the repeat period. By default tuning will disable indel states in order to decrease the overall runtime. Best tuning performance will be achieved by tuning with indel states, using the `--tune_indel` flag. 
 
 Users can also specify their own parameter sets to tune ULTRA against by using the `--tune_file <tune file path>` option. Each line in the tune file should contain arguments to run ULTRA against. An example can be seen in `examples/tune_file` which contains:
 ```

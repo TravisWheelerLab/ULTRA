@@ -14,9 +14,6 @@
 #include "Symbol.hpp"
 #include "umatrix.hpp"
 
-#define OC_NONE 0
-#define OC_TRUE 1
-
 class RepeatRegion {
 public:
   std::string sequenceName;
@@ -26,9 +23,6 @@ public:
 
   unsigned long sequenceID;
   unsigned long readID;
-
-  unsigned long winOverlapSize;
-  unsigned long winTotalLength;
 
   bool combinedRepeat;
 
@@ -62,8 +56,6 @@ public:
   int mismatches;
   int insertions;
   int deletions;
-
-  int overlapCorrection;
 
   // Substitutions, insertions and deletions at each position of the repeat,
   // 3 counts per position (empty if not counted). Joined repeats add these
@@ -114,7 +106,6 @@ bool repeats_overlap(RepeatRegion *r1, RepeatRegion *r2,
                      bool require_same_period = true);
 
 // This does not dealloc r1/r2.
-// this also assuems that r2
 RepeatRegion *joint_repeat_region(RepeatRegion *r1, RepeatRegion *r2);
 
 #endif /* repeat_hpp */

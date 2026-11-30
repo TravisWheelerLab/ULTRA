@@ -5,47 +5,27 @@
 
 #include "umatrix.hpp"
 #include <algorithm>
+#include <cassert>
 #include <stdio.h>
 
-/*
- MoveMatrixForward moves the matrix forward while accounting for wrapping:
- 1. Assign previousColumn index to current column
- 2. Increment current column
- 3. Check if we need to wrap
- 4. Assign current/previous column pointers
- 5. return wrap
- */
-bool UMatrix::MoveMatrixForward() {
-
-  bool wrap = false;
-
-  // The current column is complete.
-  if (allRows != NULL) {
-    float *full = ScoreColumn(currentColumnIndex);
-    float *dst = allRows + currentColumnIndex * cellsPerColumn;
-    for (unsigned long long r = 0; r < cellsPerColumn; ++r)
-      dst[r] = full[r];
-  }
-
-  // Move forward our column indexes (this never wraps)
+// The current column is complete: the next one becomes current.
+void UMatrix::MoveMatrixForward() {
   previousColumnIndex = currentColumnIndex;
   ++currentColumnIndex;
 
-  // Assign our column pointers to the new columns
   currentScoreColumn = ScoreColumn(currentColumnIndex);
   previousScoreColumn = ScoreColumn(previousColumnIndex);
 
   currentTracebackColumn = tracebackColumns[currentColumnIndex];
-  previousTracebackColumn = tracebackColumns[previousColumnIndex];
-
-  return wrap;
 }
 
-void UMatrix::KeepAllRows() {
-  if (allRows == NULL) {
-    allRows = (float *)calloc(cellsPerColumn * (length + 1), sizeof(float));
-    allRowsSince = currentColumnIndex;
-  }
+void UMatrix::MoveTo(unsigned long long col) {
+  assert(col >= 1);
+  previousColumnIndex = col - 1;
+  currentColumnIndex = col;
+  currentScoreColumn = ScoreColumn(currentColumnIndex);
+  previousScoreColumn = ScoreColumn(previousColumnIndex);
+  currentTracebackColumn = tracebackColumns[currentColumnIndex];
 }
 
 void UMatrix::RecordHistory(unsigned long long col) {
@@ -55,99 +35,26 @@ void UMatrix::RecordHistory(unsigned long long col) {
 }
 
 float UMatrix::ScoreAt(unsigned long long col, int row) const {
+  if (pathScores != NULL)
+    return pathScores[col];
   cell d = cellDescriptions[row];
   if (d.type == CT_MATCH || d.type == CT_BACKGROUND)
     return HistoryAt(col, d.order);
-  if (allRows != NULL && col >= allRowsSince)
-    return allRows[col * cellsPerColumn + row];
   if (IsFullColumn(col))
     return ScoreColumn(col)[row];
   fprintf(stderr,
-          "UMatrix: column %llu keeps only its background and match rows; "
-          "call KeepAllRows() before computing the window to read its "
-          "insertion and deletion rows\n",
+          "UMatrix: column %llu keeps only its background and match rows\n",
           col);
   abort();
 }
 
-/*
- AdjustScoreToZero adjusts every column so that the scores are closer to zero
- (to ensure precision): every score is shifted by minus the previous
- column's background score. numberOfColumns is unused (every column is
- adjusted).
- */
-void UMatrix::AdjustScoreToZero(int numberOfColumns) {
-  // Calculate adjustment
-  lastScoreAdjustment = previousScoreColumn[0] * -1;
-  totalScoreAdjustment += lastScoreAdjustment;
-
-  float adj = lastScoreAdjustment;
-  for (unsigned long long o = 0; o < maxPeriod + 1; ++o) {
-    float *h = history + o * historyStride;
-    for (unsigned long long c = 0; c < length; ++c)
-      h[c] += adj;
-  }
-  unsigned long long cols[2] = {previousColumnIndex, currentColumnIndex};
-  for (int k = 0; k < 2; ++k) {
-    if (cols[k] < length) {
-      float *f = ScoreColumn(cols[k]);
-      for (unsigned long long r = 0; r < cellsPerColumn; ++r)
-        f[r] += adj;
-    }
-  }
-  if (allRows != NULL) {
-    for (unsigned long long i = 0; i < cellsPerColumn * length; ++i)
-      allRows[i] += adj;
-  }
-}
-
-// Resets numberOfColumns columns from startingAt to row 0 = 0 and every other
-// row = NEG_INF
-void UMatrix::AdjustScoreToZero(int startingAt, int numberOfColumns) {
-  for (int i = 0; i < numberOfColumns; ++i) {
-    unsigned long long p = i + startingAt;
-    for (unsigned long long o = 0; o < maxPeriod + 1; ++o)
-      history[o * historyStride + p] = o == 0 ? 0 : NEG_INF;
-    if (IsFullColumn(p)) {
-      float *col = ScoreColumn(p);
-      for (unsigned long long j = 1; j < cellsPerColumn; ++j)
-        col[j] = NEG_INF;
-      col[0] = 0;
-    }
-    if (allRows != NULL) {
-      float *col = allRows + p * cellsPerColumn;
-      for (unsigned long long j = 1; j < cellsPerColumn; ++j)
-        col[j] = NEG_INF;
-      col[0] = 0;
-    }
-  }
-}
-
-// Adjust every row in <column> to be [row] = [row] + adjustment
-void UMatrix::AdjustColumn(int column, float adjustment) {
-  unsigned long long c = column;
-  for (unsigned long long o = 0; o < maxPeriod + 1; ++o)
-    history[o * historyStride + c] += adjustment;
-  if (IsFullColumn(c)) {
-    float *f = ScoreColumn(c);
-    for (unsigned long long r = 0; r < cellsPerColumn; ++r)
-      f[r] += adjustment;
-  }
-  if (allRows != NULL) {
-    float *f = allRows + c * cellsPerColumn;
-    for (unsigned long long r = 0; r < cellsPerColumn; ++r)
-      f[r] += adjustment;
-  }
-}
-
-// Return the score of row in the column d before the current one (d = 0 is
-// the current column, read as it is being filled). Account for wrapping if
-// currentColumnIndex - d < 0
+// The score of row in the column d before the current one (d = 0 is the
+// current column, read as it is being filled).
 float UMatrix::PreviousScore(int row, int d) {
   float s = NEG_INF;
 
   if (d < length) {
-    unsigned long long c = PreviousColumn(d);
+    unsigned long long c = currentColumnIndex - d;
     if (c == currentColumnIndex)
       s = currentScoreColumn[row];
     else
@@ -157,192 +64,6 @@ float UMatrix::PreviousScore(int row, int d) {
   return s;
 }
 
-// Return the traceback in tracebackColumns[currentColumnIndex - d][row]
-// Account for warpping if currentColumnIndex - d < 0
-int UMatrix::PreviousTraceback(int row, int d) {
-  int r = 0;
-  if (d < length) {
-    int c = PreviousColumn(d);
-
-    r = tracebackColumns[c][row];
-  }
-
-  return r;
-}
-
-// Calculate currentColumnIndex - d while accounting for wrapping
-int UMatrix::PreviousColumn(int d) {
-  d = currentColumnIndex - d;
-  if (d < 0) { // Check if we have to cycle to the other end of the matrix
-    d += length;
-  }
-  return d;
-}
-
-/*
- ForwardTraceback returns a forward oriented traceback and
- makes the necessary adjustments for insertions and deletions:
- 1. Create an array to hold the traceback if necessary
- 2. Follow the traceback and assign the rows to the traceArray
- 3. If we encounter an insertion, the actual insertion
-        occurred (order + indelNum) previously, set the previous
-        ((order + indelNum) - 1) values to be the parentIndex
-        and then the pos - (order + indelNum) to be the correct indel row
- 4. If we encounter a deletion, the actual deletion occured (order) previously.
-    Continue as in (3), but using (order) instead of (order + indelnum)
-
- */
-int *UMatrix::ForwardTraceback(int *traceArray, int windowLength, int row) {
-  // The traceArray is forward oriented, and has correct insertion and
-  // deletion positions
-  if (windowLength > length) {
-    printf("(ForwardTraceback) Length greater than matrix length, ret NULL\n");
-    return NULL;
-  }
-
-  // If traceArray is NULl then we need to allocate the memory for our
-  // traceArray
-  if (traceArray == NULL) {
-    traceArray = (int *)malloc(sizeof(int) * (windowLength + 1));
-  }
-
-  int pos = previousColumnIndex; // pos is where in the tracebackMatrix we are
-                                 // looking
-
-  for (int i = 0; i <= windowLength; ++i) {
-
-    // Get some info on the current cell - for each tracebackColumn there
-    // are only N rows, where N is the maximum peridoicity
-    cell desc = cellDescriptions[row];
-    int rowOrder = desc.order;
-
-    // In case of C_MATCH/C_NONE we can procede normally
-    if (desc.type == CT_MATCH || desc.type == CT_BACKGROUND) {
-      traceArray[windowLength - i] = row;
-      row = tracebackColumns[pos][rowOrder];
-    }
-
-    // In case of C_INSERTION we need to set the next (order + indelnum)
-    // characters to be the cell of the insertions parent cell and then set
-    // the last character to the insertion. We do things in this order
-    // because insertions are detected (order + indelnum) after they occur,
-    // and we are reading the traceback matrix in reverse order.
-    else if (desc.type == CT_INSERTION) {
-
-      int charactersBack = desc.order + desc.indelNumber;
-      for (int j = 0; j < charactersBack; ++j) {
-
-        traceArray[windowLength - i] = desc.parentIndex;
-        ++i;
-
-        if (i > windowLength) {
-          return traceArray;
-        }
-
-        pos = pos - 1;
-        if (pos < 0) {
-          pos = length - 1;
-        }
-      }
-
-      traceArray[windowLength - i] = row;
-      row = desc.parentIndex;
-    }
-
-    // In case of C_DELETION we need to set the next (order) characters to
-    // be the cell of the deletion's parent cell
-    // and then set the last character to the actual deletion.
-    else if (desc.type == CT_DELETION) {
-      int charactersBack = desc.order;
-
-      for (int j = 0; j < charactersBack; ++j) {
-
-        traceArray[windowLength - i] = desc.parentIndex;
-        ++i;
-
-        if (i > windowLength) {
-
-          return traceArray;
-        }
-        pos = pos - 1;
-        if (pos < 0) {
-          pos = length - 1;
-        }
-      }
-
-      traceArray[windowLength - i] = row;
-      row = desc.parentIndex;
-    }
-
-    // Whenever we decrease pos we need to check and make sure we haven't
-    // gone past the matrix bounds if we have then we need to adjust for
-    // that
-    pos = pos - 1;
-    if (pos < 0) {
-      pos = length - 1;
-    }
-  }
-
-  return traceArray;
-}
-
-// This has not been debugged yet
-void UMatrix::CalculateTraceback(unsigned long long startColumn) {
-  // Assume best row is 0
-  unsigned long long row = 0;
-  float best_value = HistoryAt(startColumn, 0);
-
-  // The match rows in row order, which is order order.
-  for (unsigned long long o = 1; o < maxPeriod; ++o) {
-    float v = HistoryAt(startColumn, (int)o);
-    if (v > best_value) {
-      row = matchRows[o];
-      best_value = v;
-    }
-  }
-  // Do the normal calculations
-  for (unsigned long long i = 0; i <= startColumn; ++i) {
-
-    cell desc = cellDescriptions[row];
-    int rowOrder = desc.order;
-
-    if (desc.type == CT_MATCH || desc.type == CT_BACKGROUND) {
-      traceback[startColumn - i] = row;
-      row = tracebackColumns[startColumn - i][rowOrder];
-    }
-
-    else if (desc.type == CT_INSERTION) {
-      int charactersBack = desc.order + desc.indelNumber;
-      for (int j = 0; j < charactersBack; ++j) {
-        traceback[startColumn - i] = desc.parentIndex;
-        ++i;
-
-        if (i >= startColumn)
-          return;
-      }
-
-      traceback[startColumn - i] = row;
-      row = desc.parentIndex;
-
-    }
-
-    else if (desc.type == CT_DELETION) {
-      int charactersBack = desc.order;
-
-      for (int j = 0; j < charactersBack; ++j) {
-        traceback[startColumn - i] = desc.parentIndex;
-        ++i;
-
-        if (i >= startColumn)
-          return;
-      }
-
-      traceback[startColumn - i] = row;
-      row = desc.parentIndex;
-    }
-  }
-}
-
 void UMatrix::RestartMatrix() {
   currentColumnIndex = 1;
   previousColumnIndex = 0;
@@ -350,7 +71,6 @@ void UMatrix::RestartMatrix() {
   previousScoreColumn = ScoreColumn(0);
   currentScoreColumn = ScoreColumn(1);
 
-  previousTracebackColumn = tracebackColumns[0];
   currentTracebackColumn = tracebackColumns[1];
 
   for (unsigned long long i = 0; i < cellsPerColumn; ++i) {
@@ -359,15 +79,8 @@ void UMatrix::RestartMatrix() {
   for (unsigned long long o = 0; o < maxPeriod + 1; ++o) {
     history[o * historyStride] = 0;
   }
-
   for (unsigned long long i = 0; i < maxPeriod + 1; ++i) {
-    previousTracebackColumn[i] = 0;
-  }
-
-  if (allRows != NULL) {
-    for (unsigned long long i = 0; i < cellsPerColumn; ++i)
-      allRows[i] = 0;
-    allRowsSince = 0;
+    tracebackColumns[0][i] = 0;
   }
 }
 
@@ -384,7 +97,6 @@ void UMatrix::RestartMatrix() {
 
 void UMatrix::CreateMatrix() {
 
-  // Creation of cell descriptions
   int numberOfCells = 0;
 
   // Calculate the number of cells needed
@@ -412,12 +124,8 @@ void UMatrix::CreateMatrix() {
     }
   }
 
-  // Allocate the cell description
   cellsPerColumn = numberOfCells;
   cellDescriptions = (cell *)malloc(sizeof(cell) * (cellsPerColumn + 1));
-  // printf("%llx to %llx\n", (unsigned long)cellDescriptions, (unsigned
-  // long)cellDescriptions + sizeof(cell) * (cellsPerColumn + 1));
-  // Calculate cell descriptions
   int cellIndex = 1;
 
   // 0th order cell description
@@ -436,7 +144,6 @@ void UMatrix::CreateMatrix() {
 
     ++cellIndex;
 
-    // Calculate number of indels
     int numIns = maxInsertions;
     int numDel = maxDeletions;
 
@@ -469,14 +176,15 @@ void UMatrix::CreateMatrix() {
 
   cellsPerColumn = cellIndex;
 
-  /* for (int i = 0; i < cellsPerColumn; ++i) {
-       printf("%i: (T: %i) (O: %i) (I: %i) (P: %i)\n",
-              i,
-              cellDescriptions[i].type,
-              cellDescriptions[i].order,
-              cellDescriptions[i].indelNumber,
-              cellDescriptions[i].parentIndex);
-   }*/
+  // The longest jump an indel row makes in the traceback (see TraceFrom)
+  maxJump = 0;
+  for (unsigned long long r = 0; r < cellsPerColumn; ++r) {
+    cell d = cellDescriptions[r];
+    if (d.type == CT_INSERTION)
+      maxJump = std::max(maxJump, (long long)(d.order + d.indelNumber));
+    else if (d.type == CT_DELETION)
+      maxJump = std::max(maxJump, (long long)d.order);
+  }
 
   // The row of each order's match cell
   matchRows = (int *)malloc(sizeof(int) * maxPeriod);
@@ -531,6 +239,14 @@ void UMatrix::CreateMatrix() {
   history = (float *)calloc((maxPeriod + 1) * historyStride, sizeof(float));
   tracebackMatrix = (int *)malloc(sizeof(int) * (maxPeriod + 1) * (length + 1));
   tracebackColumns = (int **)malloc(sizeof(int *) * (length + 1));
+  if (fullColumns == NULL || history == NULL || tracebackMatrix == NULL ||
+      tracebackColumns == NULL) {
+    fprintf(stderr,
+            "Error: out of memory for a matrix of %llu columns of periods up "
+            "to %llu (see --matrix_buffer and --mem)\n",
+            (unsigned long long)length, (unsigned long long)maxPeriod - 1);
+    exit(1);
+  }
 
   // Assign columns of the traceback matrix
   for (unsigned long long i = 0; i <= length; ++i) {
@@ -540,11 +256,10 @@ void UMatrix::CreateMatrix() {
   previousScoreColumn = ScoreColumn(0);
   currentScoreColumn = ScoreColumn(1);
 
-  previousTracebackColumn = tracebackColumns[0];
   currentTracebackColumn = tracebackColumns[1];
 
   for (int i = 0; i < maxPeriod + 1; ++i) {
-    previousTracebackColumn[i] = 0;
+    tracebackColumns[0][i] = 0;
   }
 
   traceback = (int *)malloc(sizeof(int) * (length + 2));
@@ -568,15 +283,46 @@ UMatrix::UMatrix(int maximumPeriod, int maximumInsertions, int maximumDeletions,
   this->CreateMatrix();
 }
 
+UMatrix UMatrix::PathView(cell *descriptions, unsigned long long cells,
+                          int *trace, const float *scores,
+                          unsigned long long len) {
+  UMatrix v;
+  v.maxPeriod = 0;
+  v.maxInsertions = 0;
+  v.maxDeletions = 0;
+  v.length = len;
+  v.cellsPerColumn = cells;
+  v.cellDescriptions = descriptions;
+  v.traceback = trace;
+  v.pathScores = scores;
+  v.ownsMemory = false;
+  v.currentColumnIndex = 0;
+  v.previousColumnIndex = 0;
+  return v;
+}
+
+// For views only (PathView returns one by value): a view owns nothing, so
+// moving copies. An owning matrix is never moved.
+UMatrix::UMatrix(UMatrix &&o) noexcept
+    : maxPeriod(o.maxPeriod), maxInsertions(o.maxInsertions),
+      maxDeletions(o.maxDeletions), length(o.length),
+      cellsPerColumn(o.cellsPerColumn),
+      currentColumnIndex(o.currentColumnIndex),
+      previousColumnIndex(o.previousColumnIndex),
+      cellDescriptions(o.cellDescriptions), traceback(o.traceback),
+      pathScores(o.pathScores), ownsMemory(o.ownsMemory) {
+  assert(!o.ownsMemory);
+}
+
 UMatrix::~UMatrix() {
+  if (!ownsMemory)
+    return;
   free(fullColumns);
   fullColumns = NULL;
   free(history);
   history = NULL;
   free(matchRows);
   matchRows = NULL;
-  free(allRows);
-  allRows = NULL;
 
   if (tracebackMatrix != NULL) {
     free(tracebackMatrix);
@@ -596,10 +342,374 @@ UMatrix::~UMatrix() {
   currentScoreColumn = NULL;
   previousScoreColumn = NULL;
   currentTracebackColumn = NULL;
-  previousTracebackColumn = NULL;
 
   if (cellDescriptions != NULL) {
     free(cellDescriptions);
     cellDescriptions = NULL;
   }
+}
+
+/*** STREAMING ***/
+
+int UMatrix::BestRowAt(unsigned long long col) const {
+  int row = 0;
+  float best = HistoryAt(col, 0);
+  for (unsigned long long o = 1; o < maxPeriod; ++o) {
+    float v = HistoryAt(col, (int)o);
+    if (v > best) {
+      row = matchRows[o];
+      best = v;
+    }
+  }
+  return row;
+}
+
+void UMatrix::TraceFrom(unsigned long long col, int row,
+                        unsigned long long stopCol, int *below,
+                        unsigned long long *belowCol) {
+  if (below != nullptr)
+    *below = -1;
+  if (belowCol != nullptr)
+    *belowCol = stopCol - 1;
+  // With belowCol an indel is followed to its end whatever stopCol is
+  const bool finishIndel = belowCol != nullptr;
+  long long x = (long long)col;
+  const long long stop = (long long)stopCol;
+  while (x >= stop) {
+    cell desc = cellDescriptions[row];
+    if (desc.type == CT_MATCH || desc.type == CT_BACKGROUND) {
+      traceback[x] = row;
+      row = tracebackColumns[x][desc.order];
+      --x;
+      if (x < stop && below != nullptr)
+        *below = row;
+      continue;
+    }
+    // An indel cell is reached charactersBack columns after the indel
+    // starts (order + its number for an insertion, order for a deletion):
+    // the columns in between are labelled with its parent's row.
+    int charactersBack =
+        desc.type == CT_INSERTION ? desc.order + desc.indelNumber : desc.order;
+    for (int j = 0; j < charactersBack; ++j) {
+      if (x < stop && !finishIndel)
+        return;
+      traceback[x] = desc.parentIndex;
+      --x;
+    }
+    if (x < stop && !finishIndel)
+      return;
+    traceback[x] = row;
+    row = desc.parentIndex;
+    --x;
+    if (x < stop && below != nullptr) {
+      *below = row;
+      if (belowCol != nullptr)
+        *belowCol = (unsigned long long)x;
+    }
+  }
+}
+
+// Follows every path backwards at once. A path is in a background or match
+// row at a column; its predecessor is the row tracebackColumns gives, one
+// column back, or, when that is an indel row, the indel's parent match row
+// 2 + charactersBack columns back (TraceFrom labels the columns in between).
+// Paths that meet are merged. Paths still to come enter the computed columns
+// at a background or match row of one of the last MaxTracebackJump() + 2
+// columns, so every such row is seeded. When the paths at column x are few
+// enough and none is pending further back (no indel jumps past x), every
+// path goes through one of those cells of x. With midJump the cells pending
+// further back (where the indels over x start) count as well: every path
+// goes through one of those or one of x's.
+unsigned long long UMatrix::Survivors(unsigned long long lastCol,
+                                      unsigned long long minCol, size_t maxLive,
+                                      std::vector<CellAt> &live, bool midJump) {
+  live.clear();
+  if (minCol < 1)
+    minCol = 1;
+  if (lastCol < minCol)
+    return 0;
+  const long long J = MaxTracebackJump();
+  const unsigned long long ring = (unsigned long long)J + 3;
+  const unsigned long long orders = maxPeriod;
+  if (survivorRing.size() != ring)
+    survivorRing.assign(ring, std::vector<int>());
+  for (auto &v : survivorRing)
+    v.clear();
+
+  if (survivorStamp.size() != orders) {
+    survivorStamp.assign(orders, 0);
+    stamp = 0;
+  }
+
+  unsigned long long best = 0; // midJump: the cut found so far, cells in live
+  long long total = 0;    // paths pending (a cell may hold several)
+  size_t occupied = 0;    // columns with any pending (each a cell at least)
+  bool escaped = false;
+  const long long seedLo = (long long)lastCol - (J + 1);
+
+  auto add = [&](long long x, int order) {
+    if (x < (long long)minCol) {
+      escaped = true;
+      return;
+    }
+    // Paths that meet are merged when their column comes up.
+    std::vector<int> &slot = survivorRing[(unsigned long long)x % ring];
+    if (slot.empty())
+      ++occupied;
+    slot.push_back(order);
+    ++total;
+  };
+  // The distinct orders of the paths pending at column y, at most cap of
+  // them, into cells (each order once: a stamp per column)
+  auto pendingCells = [&](long long y, size_t cap,
+                          std::vector<CellAt> *cells) {
+    size_t count = 0;
+    ++stamp;
+    for (int o : survivorRing[(unsigned long long)y % ring]) {
+      if (survivorStamp[(size_t)o] == stamp)
+        continue;
+      survivorStamp[(size_t)o] = stamp;
+      if (++count > cap)
+        break;
+      if (cells != nullptr)
+        cells->push_back(CellAt{(unsigned long long)y, o});
+    }
+    return count;
+  };
+
+  std::vector<int> list;
+  for (long long x = (long long)lastCol; x >= (long long)minCol; --x) {
+    if (x >= seedLo) {
+      for (unsigned long long o = 0; o < orders; ++o)
+        add(x, (int)o);
+    }
+    unsigned long long slot = (unsigned long long)x % ring;
+    list.swap(survivorRing[slot]);
+    survivorRing[slot].clear();
+    total -= (long long)list.size();
+    if (!list.empty())
+      --occupied;
+    // Each order once (a stamp per visit, rather than sorting every column)
+    ++stamp;
+    size_t kept = 0;
+    for (int o : list) {
+      if (survivorStamp[(size_t)o] == stamp)
+        continue;
+      survivorStamp[(size_t)o] = stamp;
+      list[kept++] = o;
+    }
+    list.resize(kept);
+
+    if (escaped)
+      break; // a path left minCol: no earlier column can be a cut
+    // Every path still to come is at a row of column x, and none jumps
+    // past it.
+    if (x < seedLo && total == 0 && list.size() <= maxLive) {
+      live.clear();
+      for (int o : list)
+        live.push_back(CellAt{(unsigned long long)x, o});
+      std::sort(live.begin(), live.end(),
+                [](const CellAt &a, const CellAt &b) { return a.order < b.order; });
+      return (unsigned long long)x;
+    }
+    // Or at a row of x or at a cell pending before it, which are columns
+    // x - 1 .. x - J - 2 (an indel jumps at most J + 2 back). Each pending
+    // column holds a cell at least and each path at most one, so the cells
+    // are only counted when that leaves it possible.
+    // The paths are kept for each cell, so of those columns the one with
+    // the fewest cells is taken (the latest of them): right after the
+    // seeds the paths have not met yet.
+    const size_t most = best == 0 ? maxLive : live.size() - 1;
+    if (midJump && x < seedLo && list.size() + occupied <= most) {
+      const long long low = std::max(x - (J + 2), (long long)minCol);
+      size_t cells = list.size();
+      if (cells + (size_t)total > most)
+        for (long long y = x - 1; y >= low && cells <= most; --y)
+          cells += pendingCells(y, most, nullptr);
+      if (cells <= most) {
+        best = (unsigned long long)x;
+        live.clear();
+        for (long long y = low; y < x; ++y)
+          pendingCells(y, most, &live);
+        for (int o : list)
+          live.push_back(CellAt{best, o});
+        if (live.size() == 1)
+          break; // one cell: no column can have fewer
+      }
+    }
+
+    for (int o : list) {
+      int q = tracebackColumns[x][o];
+      cell d = cellDescriptions[q];
+      if (d.type == CT_MATCH || d.type == CT_BACKGROUND) {
+        add(x - 1, d.order);
+      } else {
+        long long cb =
+            d.type == CT_INSERTION ? d.order + d.indelNumber : d.order;
+        add(x - 2 - cb, d.order);
+      }
+    }
+    list.clear();
+  }
+  std::sort(live.begin(), live.end(), [](const CellAt &a, const CellAt &b) {
+    return a.col != b.col ? a.col < b.col : a.order < b.order;
+  });
+  return best;
+}
+
+// Follows, backwards from the last columns, every cell the paths of the
+// traceback and their scores depend on, one column at a time, each order's
+// pending cells as a few runs of columns. From a match cell of order o
+// whose pointer is
+// - its own row: the cell one column back;
+// - the background row: that row o - 1 columns back (where the score comes
+//   from; order 1 reads it in its own column) and one column back (where
+//   TraceFrom goes on);
+// - an indel row (charactersBack cb): the cells of order o 2 + cb columns
+//   back (where TraceFrom goes on) and 1 + cb back (the match cell the
+//   indel's score is a window sum from, see UModel::FirstInsertionScore,
+//   FirstDeletionScore); with labelScores also those up to one column
+//   back, which TraceFrom labels with order o (so that their scores are
+//   the path's).
+// From a background cell: the cell its pointer gives, one column back.
+// With a seed, only the cell of that order in column lastCol is followed.
+void UMatrix::Settled(unsigned long long lastCol, unsigned long long minCol,
+                      bool labelScores, std::vector<int> &all, int seed) {
+  if (minCol < 1)
+    minCol = 1;
+  all.assign(lastCol >= minCol ? (size_t)(lastCol - minCol + 1) : 0, -1);
+  if (lastCol < minCol)
+    return;
+  const int orders = (int)maxPeriod;
+  // A later column reaches back at most this many columns (an indel jump,
+  // or an entry from the background row)
+  const long long K = std::max<long long>(maxJump + 2, (long long)orders);
+  const long long last = (long long)lastCol, low = (long long)minCol;
+  // A seed cell is itself one (nothing after it is followed)
+  const long long seedLo = seed >= 0 ? last + 1 : last - K + 1;
+  if (seed < 0 && seedLo <= low)
+    return;
+  // settleRuns[o]: the pending columns of order o, as runs sorted from the
+  // latest down; settleList: the orders with any
+  if (settleRuns.size() != (size_t)orders)
+    settleRuns.assign((size_t)orders, std::vector<Run>());
+  settleList.clear();
+  for (int o = 0; o < orders; ++o) {
+    settleRuns[o].clear();
+    if (seed >= 0 && o != seed)
+      continue;
+    settleRuns[o].assign(1, Run{seed >= 0 ? last : seedLo, last});
+    settleList.push_back(o);
+  }
+  bool escaped = false;
+  // Columns a..b of order o are pending (b at most the current column)
+  auto add = [&](int o, long long a, long long b) {
+    if (a < low) {
+      escaped = true;
+      return;
+    }
+    std::vector<Run> &r = settleRuns[o];
+    if (r.empty())
+      settleList.push_back(o);
+    // Merge with the runs it overlaps or touches
+    size_t k = 0;
+    while (k < r.size() && r[k].lo > b + 1)
+      ++k;
+    size_t e = k;
+    while (e < r.size() && r[e].hi + 1 >= a) {
+      a = std::min(a, r[e].lo);
+      b = std::max(b, r[e].hi);
+      ++e;
+    }
+    if (e > k) {
+      r[k] = Run{a, b};
+      r.erase(r.begin() + (std::ptrdiff_t)k + 1, r.begin() + (std::ptrdiff_t)e);
+    } else {
+      r.insert(r.begin() + (std::ptrdiff_t)k, Run{a, b});
+    }
+  };
+  std::vector<int> here;
+  for (long long x = last; x >= low; --x) {
+    const int *tb = tracebackColumns[x];
+    // The runs of every pending order end at x or before
+    auto atX = [&](int o) {
+      const std::vector<Run> &r = settleRuns[o];
+      return !r.empty() && r[0].hi == x;
+    };
+    if (orders > 1 && atX(1) && cellDescriptions[tb[1]].type == CT_BACKGROUND)
+      add(0, x, x);
+    here.clear();
+    bool below = false; // a cell pending before x
+    for (int o : settleList) {
+      const std::vector<Run> &r = settleRuns[o];
+      if (r[0].hi == x) {
+        here.push_back(o);
+        below |= r[0].lo < x || r.size() > 1;
+      } else {
+        below = true;
+      }
+    }
+    if (escaped)
+      break; // pending before minCol: no column from here on is one
+    if (x < seedLo && here.size() == 1 && !below)
+      all[(size_t)(x - low)] = here[0];
+    for (int o : here) {
+      cell d = cellDescriptions[tb[o]];
+      if (o == 0 || d.type == CT_MATCH) {
+        add(d.order, x - 1, x - 1);
+      } else if (d.type == CT_BACKGROUND) {
+        add(0, x - 1, x - 1);
+        if (o > 1)
+          add(0, x - o + 1, x - o + 1);
+      } else {
+        long long cb =
+            d.type == CT_INSERTION ? d.order + d.indelNumber : d.order;
+        add(o, x - 2 - cb, labelScores ? x - 1 : x - 1 - cb);
+      }
+    }
+    // Column x is done
+    size_t kept = 0;
+    for (int o : settleList) {
+      std::vector<Run> &r = settleRuns[o];
+      if (!r.empty() && r[0].hi >= x) {
+        if (r[0].lo >= x)
+          r.erase(r.begin());
+        else
+          r[0].hi = x - 1;
+      }
+      if (!r.empty())
+        settleList[kept++] = o;
+    }
+    settleList.resize(kept);
+  }
+}
+
+void UMatrix::ShiftColumns(unsigned long long shift, float adjustment) {
+  if (shift == 0)
+    return;
+  if ((shift & 1) != 0 || shift > previousColumnIndex) {
+    fprintf(stderr, "UMatrix::ShiftColumns: bad shift %llu\n", shift);
+    abort();
+  }
+  const unsigned long long keep = previousColumnIndex - shift + 1;
+
+  for (unsigned long long o = 0; o < maxPeriod + 1; ++o) {
+    float *h = history + o * historyStride;
+    for (unsigned long long k = 0; k < keep; ++k)
+      h[k] = h[k + shift] + adjustment;
+  }
+  for (unsigned long long r = 0; r < 2 * cellsPerColumn; ++r)
+    fullColumns[r] += adjustment;
+
+  const unsigned long long rowsPer = maxPeriod + 1;
+  std::copy(tracebackMatrix + shift * rowsPer,
+            tracebackMatrix + (shift + keep) * rowsPer, tracebackMatrix);
+  // The path is kept up to and including the current column
+  std::copy(traceback + shift, traceback + shift + keep + 1, traceback);
+
+  previousColumnIndex -= shift;
+  currentColumnIndex -= shift;
+  currentScoreColumn = ScoreColumn(currentColumnIndex);
+  previousScoreColumn = ScoreColumn(previousColumnIndex);
+  currentTracebackColumn = tracebackColumns[currentColumnIndex];
 }
