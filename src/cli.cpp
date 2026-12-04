@@ -168,8 +168,10 @@ void Settings::prepare_settings() {
   app.add_option("--matrix_buffer", this->matrix_buffer,
                  "Columns of the model matrix (sequence positions) each "
                  "thread keeps in memory while the best path is still "
-                 "unsettled; inside repeats longer than that, ULTRA commits "
-                 "to the best path so far (a forced commit). A memory "
+                 "unsettled; inside repeats longer than that, ULTRA keeps "
+                 "the alignments still possible apart from the matrix, and "
+                 "commits to the best path so far (a forced commit) only if "
+                 "they outgrow the memory for them. A memory "
                  "setting, not the length of the windows threads split a "
                  "sequence into. Default: " +
                      std::to_string(STREAM_DEFAULT_BUFFER_MINIMUMS) +
@@ -189,8 +191,9 @@ void Settings::prepare_settings() {
 
   app.add_flag("--stream_stats", this->stream_stats,
                "Print diagnostics to stderr: forced commits (where "
-               "--matrix_buffer may change results) and, with threads, the length "
-               "of the windows and how their boundaries were joined")
+               "--matrix_buffer or -t may change results) and, with threads, "
+               "the length of the windows and how their boundaries were "
+               "joined")
       ->group("System");
 
   app.add_flag("--mem", this->show_memory,

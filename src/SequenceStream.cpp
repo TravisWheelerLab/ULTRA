@@ -573,35 +573,51 @@ bool SequenceStream::AddSegment(unsigned long long cut,
   g.start = Coord(scanFrom);
   for (unsigned long long x = scanFrom; x <= cut; ++x)
     g.seq.push_back(buf->seq[x - 1]);
-  // Each path's columns, rows and scores, then the symbols before start
-  // that their scores look back at
-  struct Traced {
-    unsigned long long first;
-    std::vector<int> trace;
-    std::vector<score_t> score;
-  };
-  std::vector<Traced> traced(live.size());
-  unsigned long long firstOfAll = scanFrom;
-  for (size_t k = 0; k < live.size(); ++k) {
-    const UMatrix::CellAt &c = live[k];
-    Traced &t = traced[k];
+  // The symbols before start that the paths' scores look back at: a path
+  // begins at most an indel's jump before scanFrom (see TraceInto), and
+  // looks back at most a period. (Any range is exact: a score whose symbols
+  // the segment does not hold is stored, see KeepPath.)
+  const unsigned long long reach = (unsigned long long)matrix->maxPeriod +
+                                   (unsigned long long)matrix->MaxTracebackJump() +
+                                   2;
+  const unsigned long long leadCol = scanFrom > reach ? scanFrom - reach : 1;
+  g.leadStart = Coord(leadCol);
+  for (unsigned long long x = leadCol; x < scanFrom; ++x)
+    g.lead.push_back(buf->seq[x - 1]);
+  size_t bytes = (g.seq.size() + g.lead.size()) * sizeof(symbol);
+  if (keepSettled) {
+    g.enterSettled = AppendSettled(g.settled, scanFrom, cut);
+    bytes += g.settled.size() * sizeof(int);
+  }
+
+  // Each path is traced and kept in turn (one path's columns at a time),
+  // until the segments would take more than segmentBudget.
+  std::vector<int> trace;
+  std::vector<score_t> score;
+  for (const UMatrix::CellAt &c : live) {
+    if (pendingBytes + bytes > segmentBudget)
+      return false;
     int below = -1;
-    t.first = TraceInto(c.col, matrix->matchRows[c.order], below);
-    firstOfAll = std::min(firstOfAll, t.first);
-    const double scoreBase = PathScore(t.first);
-    for (unsigned long long x = t.first; x <= c.col; ++x) {
-      t.trace.push_back(matrix->traceback[x]);
-      t.score.push_back(
+    const unsigned long long first =
+        TraceInto(c.col, matrix->matchRows[c.order], below);
+    const double scoreBase = PathScore(first);
+    trace.clear();
+    score.clear();
+    for (unsigned long long x = first; x <= c.col; ++x) {
+      trace.push_back(matrix->traceback[x]);
+      score.push_back(
           (score_t)std::llround((PathScore(x) - scoreBase) * SCORE_SCALE));
     }
     g.end.push_back(PathCell{Coord(c.col), c.order});
     g.enter.push_back(PathCell{
-        Coord(t.first - 1),
+        Coord(first - 1),
         below >= 0 ? matrix->cellDescriptions[below].order : -1});
     g.scoreBase.push_back(scoreBase);
+    size_t pathBytes = 0;
+    g.paths.push_back(KeepPath(g, Coord(first), trace, score, pathBytes));
     std::vector<int> rows;
     g.pathEnter.push_back(
-        keepSettled ? AppendSettled(rows, t.first, c.col, c.order) : -1);
+        keepSettled ? AppendSettled(rows, first, c.col, c.order) : -1);
     std::vector<SettledRun> runs;
     for (size_t x = 0; x < rows.size(); ++x) {
       if (rows[x] < 0)
@@ -612,25 +628,9 @@ bool SequenceStream::AddSegment(unsigned long long cut,
       else
         runs.push_back(SettledRun{(unsigned int)x, 1, rows[x]});
     }
+    runs.shrink_to_fit();
+    bytes += pathBytes + runs.size() * sizeof(SettledRun);
     g.pathSettled.push_back(std::move(runs));
-  }
-  const unsigned long long back = (unsigned long long)matrix->maxPeriod;
-  const unsigned long long leadCol =
-      firstOfAll > back ? firstOfAll - back : 1;
-  g.leadStart = Coord(leadCol);
-  for (unsigned long long x = leadCol; x < scanFrom; ++x)
-    g.lead.push_back(buf->seq[x - 1]);
-
-  size_t bytes = (g.seq.size() + g.lead.size()) * sizeof(symbol);
-  for (size_t k = 0; k < live.size(); ++k) {
-    size_t pathBytes = 0;
-    g.paths.push_back(KeepPath(g, Coord(traced[k].first), traced[k].trace,
-                               traced[k].score, pathBytes));
-    bytes += pathBytes + g.pathSettled[k].size() * sizeof(SettledRun);
-  }
-  if (keepSettled) {
-    g.enterSettled = AppendSettled(g.settled, scanFrom, cut);
-    bytes += g.settled.size() * sizeof(int);
   }
   if (pendingBytes + bytes > segmentBudget)
     return false;
@@ -1188,6 +1188,8 @@ bool SequenceStream::SettledCell(unsigned long first,
       const size_t i = path[j] >= 0 ? (size_t)path[j] : 0;
       // (every path has the columns of a cell they all go through)
       const size_t x = (size_t)(c - g.First(i));
+      if (x >= g.paths[i].length)
+        continue; // (cannot happen: the path has every cell they all go through)
       coord = c;
       row = settled[j];
       score = g.scoreBase[i] + ScoreBits(PathScoreAt(g, i, x));
