@@ -1186,10 +1186,10 @@ void Settings::print_memory_usage(FILE *out) {
   fprintf(out, "*Most sequence needs about the low end (plus some MB for the "
                "program); long satellite arrays can take up to the high "
                "end\n");
-  fprintf(out, "*Results can depend on the matrix buffer only inside repeats "
-               "longer than about the buffer (forced commits, counted by "
-               "--stream_stats); a larger buffer uses more memory, not more "
-               "time\n");
+  fprintf(out, "*Results can depend on the matrix buffer and threads only "
+               "inside repeats whose paths outgrow the memory kept for them "
+               "(forced commits, counted by --stream_stats); a larger buffer "
+               "uses more memory, not more time\n");
   if (this->in_file.empty() && this->threads > 1)
     fprintf(out, "*Give the input file too, so that --threads is planned as "
                  "in the real run\n");

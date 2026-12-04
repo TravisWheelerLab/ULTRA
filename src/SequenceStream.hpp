@@ -15,13 +15,16 @@
 //     window (a repeat going on past the cell stays open, see below), and
 //     the matrix is shifted so that only the columns the model still looks
 //     back at stay.
-//  2. All paths go through at most MAX_CANDIDATES cells of a column (a long
-//     repeat keeps the paths at its multiples of the period apart): each of
-//     those paths is kept for the columns before (a segment), and a later
-//     commit, whose path comes in through one of the cells, says which.
-//     This is as exact as 1. While walking into the next chunk (BeginWalk),
-//     1 keeps its one path as a segment too, so that a stitch may still be
-//     in its columns.
+//  2. All paths go through a few cells of a column (a long repeat keeps the
+//     paths at its multiples of the period apart; a homopolymer keeps one in
+//     nearly every row): each of those paths is kept for the columns before
+//     (a segment), and a later commit, whose path comes in through one of
+//     the cells, says which. This is as exact as 1. A column with at most
+//     MAX_CANDIDATES cells is looked for first, then one with any number.
+//     A kept path takes a few bytes per change of row (see KeptPath), so a
+//     path that stays in one row costs nearly nothing however long it is.
+//     While walking into the next chunk (BeginWalk), 1 keeps its one path as
+//     a segment too, so that a stitch may still be in its columns.
 //     Failing that, the cut may be inside indels: two alignments of an array
 //     side by side, one keeping itself alive with an indel every unit, have
 //     a path inside an indel at nearly every column. Each such path is then
@@ -83,9 +86,9 @@ unsigned long StreamColdStart(long long maxPeriod, long long ins,
 // The most memory the paths kept inside long repeats (case 2 above) may
 // take, for a matrix of matrixBytes: at least STREAM_SEGMENT_BUDGET_MIN
 // bytes, and STREAM_SEGMENT_BUDGET_MATRICES matrices. Past it a commit is
-// forced: in a long array with little variation the paths at every multiple
-// of the period stay apart to its end (a homopolymer keeps about every
-// order).
+// forced: in a long array the paths at every multiple of the period stay
+// apart to its end, and each takes a few bytes per change of row (at least
+// a symbol per column for the segment).
 const double STREAM_SEGMENT_BUDGET_MIN = 256.0 * 1024 * 1024;
 const double STREAM_SEGMENT_BUDGET_MATRICES = 4;
 double StreamSegmentBudget(double matrixBytes);
@@ -244,6 +247,7 @@ public:
     return s;
   }
 
+  // Cells of a cut looked for first (see case 2 above)
   static const size_t MAX_CANDIDATES = 64;
   static const unsigned long REANCHOR_EVERY = 16384; // symbols
 
@@ -268,26 +272,54 @@ private:
   // case 2 above) ends at the indel's match cell, before the segment's last
   // column, and a path of the next segment that goes on in it begins right
   // after that cell, before that segment's start.
+  // A path of a segment: the row of each column as runs, and the score of
+  // each column less the path's scoreBase, in score units (exact, and in
+  // range: the path's columns were all in the matrix). Only the scores that
+  // are not the column before's plus the step of staying in the same
+  // background or match row (StayStep) are stored, so a path that stays in
+  // one row takes a few bytes however long it is.
+  struct KeptPath {
+    struct Run {
+      unsigned int length;
+      int row;
+    };
+    struct Score {
+      unsigned int at; // column from the path's first
+      score_t value;
+    };
+    std::vector<Run> runs;
+    std::vector<Score> scores; // by at
+    size_t length = 0;
+  };
+  // Cells of a path, at columns from its first: length columns from from,
+  // all in row
+  struct SettledRun {
+    unsigned int from;
+    unsigned int length;
+    int row;
+  };
+
   struct Segment {
     unsigned long start = 0;
     std::vector<symbol> seq;
+    // The symbols of coordinates leadStart .. start - 1: those the paths'
+    // scores look back at before start (see StayStep)
+    unsigned long leadStart = 0;
+    std::vector<symbol> lead;
     std::vector<PathCell> end;   // the cell each path ends in
     std::vector<PathCell> enter; // the cell it goes on in before its first
-    std::vector<std::vector<int>> trace;
-    // Score of each column less scoreBase, in score units: exact, and in
-    // range (the path's columns were all in the matrix)
-    std::vector<std::vector<score_t>> score;
+    std::vector<KeptPath> paths;
     std::vector<double> scoreBase;
     // BeginProvisional: as ExtractJob::settled, for the segment's columns.
     // Every path goes through these cells: none ends before one (it would
     // be inside an indel there).
     std::vector<int> settled;
-    // BeginProvisional, by path: the cells (column from the path's first,
-    // row) settled from its last cell alone, and the order of its enter
-    // cell if that is one (-1 if not). They hold for the path a later
-    // commit picks if its own cells settle down to one cell at the last
-    // column, the path's (see ResolveSegments).
-    std::vector<std::vector<std::pair<size_t, int>>> pathSettled;
+    // BeginProvisional, by path: the cells settled from its last cell
+    // alone, and the order of its enter cell if that is one (-1 if not).
+    // They hold for the path a later commit picks if its own cells settle
+    // down to one cell at the last column, the path's (see
+    // ResolveSegments).
+    std::vector<std::vector<SettledRun>> pathSettled;
     std::vector<int> pathEnter;
     // The order of the cell of the column before start that the last
     // columns settled when it was kept (-1 if none)
@@ -301,7 +333,40 @@ private:
       return i;
     }
     unsigned long First(size_t i) const { return enter[i].coord + 1; }
+    // The symbol of coordinate c, or false if the segment does not hold it
+    bool Symbol(unsigned long c, symbol &s) const {
+      if (c >= start) {
+        if (c - start >= seq.size())
+          return false;
+        s = seq[c - start];
+        return true;
+      }
+      if (c < leadStart)
+        return false;
+      s = lead[c - leadStart];
+      return true;
+    }
   };
+  // The score of column coord of a path in row, less that of the column
+  // before when the path is in row there too, if a background or match row
+  // and the segment holds the symbols it reads; false otherwise.
+  bool StayStep(const Segment &g, int row, unsigned long coord,
+                score_t &step) const;
+  // Path i of segment g as its first len columns' rows and scores (either
+  // may be null), or the row and score of one column (PathRow, PathScoreAt)
+  void ExpandPath(const Segment &g, size_t i, size_t len,
+                  std::vector<int> *trace, std::vector<score_t> *score) const;
+  int PathRow(const Segment &g, size_t i, size_t x) const;
+  static size_t KeptBytes(const KeptPath &kp) {
+    return sizeof(KeptPath) + kp.runs.capacity() * sizeof(KeptPath::Run) +
+           kp.scores.capacity() * sizeof(KeptPath::Score);
+  }
+  score_t PathScoreAt(const Segment &g, size_t i, size_t x) const;
+  // The KeptPath of columns from coordinate first with rows trace and
+  // scores score, and its bytes
+  KeptPath KeepPath(const Segment &g, unsigned long first,
+                    const std::vector<int> &trace,
+                    const std::vector<score_t> &score, size_t &bytes) const;
 
   Ultra *ultra;
   s_uthread *uth;
@@ -392,7 +457,9 @@ private:
   unsigned long long CommitPath(unsigned long long from, int row,
                                 unsigned long long to, bool isLast);
   void CheckForcedJoin(int order);
-  void AddSegment(unsigned long long cut,
+  // Keeps the paths of live as a segment, unless that would take the
+  // segments past segmentBudget; returns whether it did.
+  bool AddSegment(unsigned long long cut,
                   const std::vector<UMatrix::CellAt> &live);
   unsigned long long TraceInto(unsigned long long col, int row, int &below);
   void ResolveSegments(const PathCell &below, Path &p,
@@ -412,7 +479,6 @@ private:
   void CloseOpen(const ExtractJob &job);
   void Shift(unsigned long long cut);
   double PathScore(unsigned long long col) const;
-  size_t SegmentBytes(unsigned long long cut, size_t paths) const;
 };
 
 #endif /* SequenceStream_hpp */
