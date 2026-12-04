@@ -168,8 +168,10 @@ void Settings::prepare_settings() {
   app.add_option("--matrix_buffer", this->matrix_buffer,
                  "Columns of the model matrix (sequence positions) each "
                  "thread keeps in memory while the best path is still "
-                 "unsettled; inside repeats longer than that, ULTRA commits "
-                 "to the best path so far (a forced commit). A memory "
+                 "unsettled; inside repeats longer than that, ULTRA keeps "
+                 "the alignments still possible apart from the matrix, and "
+                 "commits to the best path so far (a forced commit) only if "
+                 "they outgrow the memory for them. A memory "
                  "setting, not the length of the windows threads split a "
                  "sequence into. Default: " +
                      std::to_string(STREAM_DEFAULT_BUFFER_MINIMUMS) +
@@ -189,8 +191,9 @@ void Settings::prepare_settings() {
 
   app.add_flag("--stream_stats", this->stream_stats,
                "Print diagnostics to stderr: forced commits (where "
-               "--matrix_buffer may change results) and, with threads, the length "
-               "of the windows and how their boundaries were joined")
+               "--matrix_buffer or -t may change results) and, with threads, "
+               "the length of the windows and how their boundaries were "
+               "joined")
       ->group("System");
 
   app.add_flag("--mem", this->show_memory,
@@ -1186,10 +1189,10 @@ void Settings::print_memory_usage(FILE *out) {
   fprintf(out, "*Most sequence needs about the low end (plus some MB for the "
                "program); long satellite arrays can take up to the high "
                "end\n");
-  fprintf(out, "*Results can depend on the matrix buffer only inside repeats "
-               "longer than about the buffer (forced commits, counted by "
-               "--stream_stats); a larger buffer uses more memory, not more "
-               "time\n");
+  fprintf(out, "*Results can depend on the matrix buffer and threads only "
+               "inside repeats whose paths outgrow the memory kept for them "
+               "(forced commits, counted by --stream_stats); a larger buffer "
+               "uses more memory, not more time\n");
   if (this->in_file.empty() && this->threads > 1)
     fprintf(out, "*Give the input file too, so that --threads is planned as "
                  "in the real run\n");

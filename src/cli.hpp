@@ -5,7 +5,7 @@
 #ifndef ULTRA_CLI_HPP
 #define ULTRA_CLI_HPP
 
-#define ULTRA_VERSION_STRING "1.4.1"
+#define ULTRA_VERSION_STRING "1.4.2"
 
 // The default --matrix_buffer (the matrix columns a SequenceStream keeps):
 // STREAM_DEFAULT_BUFFER_MINIMUMS times the smallest buffer -p, -i and -d
@@ -13,13 +13,14 @@
 // - It changes results only through forced commits. With cuts inside
 //   indels (SequenceStream case 2) the smallest buffer left none on 383 Mb
 //   of human chromosomes at -p 100, chrX at -p 500 and two centromeric
-//   arrays at -p 1000; only synthetic runs where more than MAX_CANDIDATES
-//   alignments stay alive (a 16 kb poly-A) still force commits.
+//   arrays at -p 1000. Since the paths of a homopolymer are kept too
+//   (SequenceStream case 2), none was left on synthetic arrays of up to
+//   3 Mb either.
 // - Each commit has a fixed cost: at the smallest buffer runs took 2.5%
 //   (-p 100) to 6% (-p 1000) longer than at 4 times it, at twice it 0.5%.
 // - Below about -p 400 a column costs little (under 64 MB per thread for
-//   STREAM_DEFAULT_MIN_BUFFER of them): the floor gives such runs more room
-//   (at -p 100 the poly-A above forces no commit with it). More columns did
+//   STREAM_DEFAULT_MIN_BUFFER of them): the floor gives such runs more room.
+//   More columns did
 //   not make small -p faster (-p 10: 131072 columns as fast as 20000).
 const unsigned long long STREAM_DEFAULT_BUFFER_MINIMUMS = 2;
 const long long STREAM_DEFAULT_MIN_BUFFER = 20000;

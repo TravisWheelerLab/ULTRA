@@ -129,7 +129,7 @@ ULTRA now reads each sequence as one continuous stream instead of overlapping wi
 
 - `--win_size`, `--overlap`, `--windows` and `--show_wid` were removed, and `-r`/`--read_all` is ignored.
 - `--matrix_buffer` sets how many sequence positions of the model's matrix each thread keeps in memory. To see the memory a run needs without running it, add `--mem` to the command.
-- Output is the same for any `-t`. It is also the same for any `--matrix_buffer`, unless `--stream_stats` reports forced commits.
+- Output is the same for any `-t` and any `--matrix_buffer`, unless `--stream_stats` reports forced commits. These happen only inside repeats so long that the alignments kept for them outgrow their memory; none of our tests, including 3 Mb homopolymers, had any.
 
 </details>
 
