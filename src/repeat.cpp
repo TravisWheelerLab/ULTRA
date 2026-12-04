@@ -575,14 +575,14 @@ void RepeatRegion::StoreScores(UMatrix *matrix) {
     int cell = matrix->traceback[p];
     if (matrix->cellDescriptions[cell].type != CT_MATCH)
       cell = matrix->cellDescriptions[cell].parentIndex;
-    float s = matrix->ScoreAt(p, cell);
+    double s = matrix->BitsAt(p, cell);
 
     int prevCell = matrix->traceback[p - 1];
     if (matrix->cellDescriptions[prevCell].type != CT_MATCH)
       prevCell = matrix->cellDescriptions[prevCell].parentIndex;
-    float ps = matrix->ScoreAt(p - 1, prevCell);
+    double ps = matrix->BitsAt(p - 1, prevCell);
 
-    scores[i - 1] = s - ps;
+    scores[i - 1] = (float)(s - ps);
   }
 }
 
@@ -933,7 +933,7 @@ RepeatRegion *GetNextRepeat(SequenceWindow *window, UMatrix *matrix, int *pos) {
     region->sequenceStart =
         window->start + (i - region->repeatPeriod) - 1;
 
-    region->startScore = matrix->ScoreAt(i, row);
+    region->startScore = matrix->BitsAt(i, row);
 
     int length = region->repeatPeriod;
 
@@ -953,8 +953,8 @@ RepeatRegion *GetNextRepeat(SequenceWindow *window, UMatrix *matrix, int *pos) {
 
     row = matrix->traceback[i - 1];
 
-    region->endScore = matrix->ScoreAt(i - 1, row);
-    region->regionScore = region->endScore - region->startScore;
+    region->endScore = matrix->BitsAt(i - 1, row);
+    region->regionScore = (float)(region->endScore - region->startScore);
   }
 
   *pos = i;
@@ -1131,11 +1131,13 @@ RepeatRegion *joint_repeat_region(RepeatRegion *r1, RepeatRegion *r2) {
     joint_rep->mismatches = (int)totals[0];
     joint_rep->insertions = (int)totals[1];
     joint_rep->deletions = (int)totals[2];
-    float score = r1->regionScore;
+    // In double: the changes are exact (see score_t), and a float sum over
+    // a long repeat would drift by its rounding at every position.
+    double score = r1->regionScore;
     for (size_t k = std::min(past, (size_t)r2->repeatLength);
          k < r2->repeatLength; ++k)
       score += r2->scores[k];
-    joint_rep->regionScore = score;
+    joint_rep->regionScore = (float)score;
   }
 
   // Join splits by combining the split vectors (joining the logo numbers

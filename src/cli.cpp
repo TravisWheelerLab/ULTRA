@@ -2,6 +2,7 @@
 // Created by Daniel Olson on 4/14/23.
 //
 
+#include "UltraError.hpp"
 #include "cli.hpp"
 #include "SequenceStream.hpp"
 #include "umodel.hpp"
@@ -26,6 +27,9 @@ const double PLAN_UNITS_PER_THREAD = 50;
 const double PLAN_MIN_GAIN = 0.01;
 const double PLAN_CHUNK_STEP = 0.85;
 const double PLAN_TIE = 1e-9;
+// Thread counts tried: every one up to PLAN_EVERY_THREADS, then 10% apart.
+const size_t PLAN_EVERY_THREADS = 64;
+const double PLAN_THREAD_STEP = 1.1;
 
 // PLAN_MIN_GAIN in percent, for messages
 std::string PlanGainPercent() {
@@ -172,9 +176,11 @@ void Settings::prepare_settings() {
                      " x the smallest buffer the model allows (it grows "
                      "with -p, -i and -d), at least " +
                      std::to_string(STREAM_DEFAULT_MIN_BUFFER) +
-                     " columns (--mem shows the value and the memory). "
-                     "Memory grows with it, speed does not. It can change "
-                     "results only at forced commits (see --stream_stats)")
+                     " columns, and at most what the range of the scores "
+                     "allows with these settings (--mem shows the value and "
+                     "the memory). Memory grows with it, speed does not. It "
+                     "can change results only at forced commits (see "
+                     "--stream_stats)")
       ->group("System");
 
   // Deprecated, ignored (parse_input warns)
@@ -609,8 +615,9 @@ bool Settings::parse_input(int argc, const char **argv) {
     passed = false;
   }
 
-  if (this->transition_nr < 0.0 || this->transition_nr > 1.0) {
-    fprintf(stderr, "--nr must be >= 0.0 and <= 1.0\n");
+  // At 1 the background could never continue: no path is possible.
+  if (this->transition_nr < 0.0 || this->transition_nr >= 1.0) {
+    fprintf(stderr, "--nr must be >= 0.0 and < 1.0\n");
     passed = false;
   }
 
@@ -731,16 +738,34 @@ long long Settings::default_matrix_buffer(BufferLimit *why) const {
     buffer = STREAM_DEFAULT_MIN_BUFFER;
     reason = BufferLimit::Floor;
   }
+  // (A buffer past INT_MAX is an error, see assign_settings: the scores of
+  // such a -p are not worth computing.)
+  const long long most =
+      buffer <= (long long)INT_MAX ? this->max_matrix_buffer() : buffer;
+  if (buffer > most && most >= (long long)this->stream_min_buffer()) {
+    buffer = most;
+    reason = BufferLimit::Scores;
+  }
   if (why)
     *why = reason;
   return buffer;
 }
 
+long long Settings::max_matrix_buffer() const {
+  UModel probe((int)this->max_period + 1, (int)this->max_insert,
+               (int)this->max_delete);
+  this->configure_model(&probe);
+  const unsigned long long most = probe.MaxExactColumns();
+  // SequenceStream's matrix has 3 more columns than the buffer
+  return most > 3 ? (long long)std::min<unsigned long long>(most - 3, LLONG_MAX)
+                  : 0;
+}
+
 double Settings::matrix_bytes_per_column() const {
   double bytes =
-      (double)(this->max_period + 1) * (sizeof(float) + sizeof(int));
+      (double)(this->max_period + 1) * (sizeof(score_t) + sizeof(int));
   if (UsesBlockedKernel(this->max_insert, this->max_delete))
-    bytes += (double)POSITION_EMISSION_ARRAYS * sizeof(float);
+    bytes += (double)POSITION_EMISSION_ARRAYS * sizeof(score_t);
   return bytes;
 }
 
@@ -969,27 +994,41 @@ bool Settings::plan_threads() {
     longest = std::max(longest, (double)len);
   }
 
+  // Every thread count up to PLAN_EVERY_THREADS, then counts PLAN_THREAD_STEP
+  // apart, and the one asked for: each costs time in proportion to the
+  // input read, which grows with -t.
+  std::vector<size_t> counts;
+  for (size_t t = 1; t <= asked;) {
+    counts.push_back(t);
+    if (t < PLAN_EVERY_THREADS)
+      ++t;
+    else
+      t = std::max(t + 1, (size_t)std::ceil((double)t * PLAN_THREAD_STEP));
+  }
+  if (counts.back() != asked)
+    counts.push_back(asked);
   std::vector<double> scratch;
-  std::vector<double> time(asked + 1, 0.0), chunk(asked + 1, 0.0);
+  std::vector<double> time(counts.size()), chunk(counts.size());
   double best = -1;
-  for (size_t t = 1; t <= asked; ++t) {
-    time[t] = model.Time(t, chunk[t], scratch);
-    if (best < 0 || time[t] < best)
-      best = time[t];
+  for (size_t i = 0; i < counts.size(); ++i) {
+    time[i] = model.Time(counts[i], chunk[i], scratch);
+    if (best < 0 || time[i] < best)
+      best = time[i];
   }
   // The fewest threads within PLAN_MIN_GAIN of the fastest.
-  size_t use = asked;
-  for (size_t t = 1; t <= asked; ++t) {
-    if (time[t] <= (1 + PLAN_MIN_GAIN) * best) {
-      use = t;
+  size_t pick = counts.size() - 1;
+  for (size_t i = 0; i < counts.size(); ++i) {
+    if (time[i] <= (1 + PLAN_MIN_GAIN) * best) {
+      pick = i;
       break;
     }
   }
+  const size_t use = counts[pick];
   // A chunk longer than the longest sequence splits nothing (the same
   // units), but the reader keeps several chunks of windows: at a small -p
   // the longest chunk tried is gigabases.
   this->stream_chunk = (unsigned long long)std::min(
-      chunk[this->force_threads ? asked : use],
+      chunk[this->force_threads ? counts.size() - 1 : pick],
       std::max(longest, model.fewestChunk));
   if (use >= asked || this->force_threads)
     return false;
@@ -1005,28 +1044,6 @@ bool Settings::plan_threads() {
 void Settings::assign_settings() {
   if (!this->mask_file.empty()) {
     this->produce_mask = true;
-  }
-
-  const bool default_buffer = this->matrix_buffer == -1;
-  if (default_buffer)
-    this->matrix_buffer = this->default_matrix_buffer(nullptr);
-  {
-    unsigned long long need = this->stream_min_buffer();
-    if (this->matrix_buffer < (long long)need) {
-      if (!default_buffer)
-        fprintf(stderr,
-                "Warning: --matrix_buffer %lld raised to %llu, the smallest "
-                "these -p, -i and -d allow\n",
-                this->matrix_buffer, need);
-      this->matrix_buffer = (long long)need;
-    }
-    if (this->matrix_buffer > (long long)INT_MAX - 3) {
-      fprintf(stderr,
-              "Error: --period %llu needs a matrix buffer of %lld columns, "
-              "more than the at most %d supported\n",
-              this->max_period, this->matrix_buffer, INT_MAX - 3);
-      exit(1);
-    }
   }
 
   this->a_freq = this->at / 2.0;
@@ -1046,9 +1063,62 @@ void Settings::assign_settings() {
     this->t_freq = this->acgt[3] / sum;
   }
 
+  // (The default buffer and its limit depend on the model's scores, which
+  // the frequencies above are part of.)
+  const bool default_buffer = this->matrix_buffer == -1;
+  if (default_buffer)
+    this->matrix_buffer = this->default_matrix_buffer(nullptr);
+  {
+    unsigned long long need = this->stream_min_buffer();
+    if (this->matrix_buffer < (long long)need) {
+      if (!default_buffer)
+        fprintf(stderr,
+                "Warning: --matrix_buffer %lld raised to %llu, the smallest "
+                "these -p, -i and -d allow\n",
+                this->matrix_buffer, need);
+      this->matrix_buffer = (long long)need;
+    }
+    if (this->matrix_buffer > (long long)INT_MAX - 3) {
+      ThrowError("Error: --period %llu needs a matrix buffer of %lld columns, "
+                 "more than the at most %d supported",
+                 this->max_period, this->matrix_buffer, INT_MAX - 3);
+    }
+    // The scores are 32-bit integers (see score_t): how far they can move
+    // over the matrix depends on the probabilities and -p.
+    const long long most = this->max_matrix_buffer();
+    if (this->matrix_buffer > most) {
+      if (most < (long long)need)
+        ThrowError("Error: -p %llu needs a matrix buffer of at least %llu "
+                   "columns, more than the %lld these settings allow",
+                   this->max_period, need, most);
+      ThrowError("Error: --matrix_buffer %lld is more than the %lld columns "
+                 "these settings allow",
+                 this->matrix_buffer, most);
+    }
+  }
+
   if (this->no_split) {
     this->max_split = 0;
   }
+}
+
+void Settings::configure_model(UModel *mod) const {
+  mod->periodDecay = this->period_decay;
+
+  mod->SetMatchProbabilities(this->match_probability);
+  mod->SetATCGProbabilities(this->a_freq, this->t_freq, this->c_freq,
+                            this->g_freq);
+
+  mod->tp_zeroToMatch = this->transition_nr;
+  mod->tp_matchToZero = this->transition_rn;
+
+  mod->tp_matchToInsertion = this->transition_ri;
+  mod->tp_matchToDeletion = this->transition_rd;
+
+  mod->tp_consecutiveInsertion = this->transition_ii;
+  mod->tp_consecutiveDeletion = this->transition_dd;
+
+  mod->CalculateScores();
 }
 
 namespace {
@@ -1070,7 +1140,7 @@ void Settings::print_memory_usage(FILE *out) {
   const double perColumn = this->matrix_bytes_per_column();
   // The kept columns, and every state of the previous and current column
   const double matrix =
-      columns * perColumn + 2.0 * this->model_cells() * sizeof(float);
+      columns * perColumn + 2.0 * this->model_cells() * sizeof(score_t);
   // The reader's windows
   const double input =
       (double)this->stream_read_window() *
@@ -1079,7 +1149,7 @@ void Settings::print_memory_usage(FILE *out) {
   // The paths kept inside long arrays with little variation
   const double kept = StreamSegmentBudget((double)(this->max_period + 1) *
                                           columns *
-                                          (sizeof(float) + sizeof(int)));
+                                          (sizeof(score_t) + sizeof(int)));
 
   BufferLimit why;
   std::string reason = "set with --matrix_buffer";
@@ -1093,6 +1163,9 @@ void Settings::print_memory_usage(FILE *out) {
     case BufferLimit::Floor:
       reason = "default: at least " +
                std::to_string(STREAM_DEFAULT_MIN_BUFFER) + " columns";
+      break;
+    case BufferLimit::Scores:
+      reason = "default: the most these settings allow";
       break;
     }
   }
@@ -1336,8 +1409,7 @@ std::vector<std::string> tune_settings_for_path(std::string path) {
   std::ifstream file(path);
 
   if (!file.is_open()) {
-    std::cerr << "Failed to open settings file: " << path << std::endl;
-    exit(1);
+    ThrowError("Failed to open settings file: %s", path.c_str());
   }
 
   std::string line;
@@ -1351,9 +1423,8 @@ std::vector<std::string> tune_settings_for_path(std::string path) {
       Settings *test_settings = new Settings();
       test_settings->prepare_settings();
       if (!test_settings->parse_input(argc, (const char **)argv)) {
-        std::cerr << "Invalid arguments on line " << line_num
-                  << " in tune file. \"" << line << "\"" << std::endl;
-        exit(1);
+        ThrowError("Invalid arguments on line %d in tune file. \"%s\"",
+                   line_num, line.c_str());
       }
 
       for (int i = 0; i < argc; ++i) {

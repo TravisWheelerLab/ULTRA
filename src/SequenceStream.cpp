@@ -9,6 +9,7 @@
 #include "ColumnTeam.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -26,7 +27,7 @@ const unsigned long long MIN_BUFFER_KEEPS = 8;
 struct PathWindow {
   SequenceWindow window;
   std::vector<int> trace;
-  std::vector<float> scores;
+  std::vector<double> scores;
   UMatrix view;
 
   PathWindow(const std::vector<symbol> &seq, const std::vector<int> &tr,
@@ -50,15 +51,16 @@ struct PathWindow {
     std::copy(tr.begin(), tr.end(), t.begin() + 1);
     return t;
   }
-  // Relative to the first element: the repeats' scores are floats.
-  static std::vector<float> Scores(const std::vector<double> &score,
-                                   double before) {
+  // Relative to the first element (exact: the scores are multiples of
+  // 1 / SCORE_SCALE, far from the limits of a double)
+  static std::vector<double> Scores(const std::vector<double> &score,
+                                    double before) {
     const size_t len = score.size();
     double zero = len > 0 ? score[0] : before;
-    std::vector<float> s(len + 2, 0.0f);
-    s[0] = (float)(before - zero);
+    std::vector<double> s(len + 2, 0.0);
+    s[0] = before - zero;
     for (size_t j = 1; j <= len; ++j)
-      s[j] = (float)(score[j - 1] - zero);
+      s[j] = score[j - 1] - zero;
     s[len + 1] = s[len];
     return s;
   }
@@ -155,7 +157,7 @@ std::string Count(unsigned long long n, const char *one, const char *many) {
 void StreamStats::Print(FILE *out, bool threaded) const {
   if (forcedCommits == 0)
     fprintf(out, "stream: no forced commits: results do not depend on "
-                 "--matrix_buffer (up to float rounding)\n");
+                 "--matrix_buffer\n");
   else
     fprintf(out,
             "stream: %s inside repeats much longer than --matrix_buffer: the "
@@ -212,14 +214,14 @@ SequenceStream::SequenceStream(Ultra *u, uthread *t) {
     fprintf(stderr,
             "Internal error: stream buffer %llu, keeps %llu (expected %llu)\n",
             cap, keep, expect);
-    exit(1);
+    abort();
   }
 
   buf.reset(new SequenceWindow(cap + 1));
 
   double matrixBytes = (double)(matrix->maxPeriod + 1) *
                        (double)(matrix->length + 1) *
-                       (sizeof(float) + sizeof(int));
+                       (sizeof(score_t) + sizeof(int));
   segmentBudget = (size_t)StreamSegmentBudget(matrixBytes);
 }
 
@@ -377,7 +379,7 @@ void SequenceStream::TakeRepeats(std::vector<RepeatRegion *> &out) {
 size_t SequenceStream::SegmentBytes(unsigned long long cut,
                                     size_t paths) const {
   size_t cols = cut >= scanFrom ? (size_t)(cut - scanFrom + 1) : 0;
-  return cols * (sizeof(symbol) + paths * (sizeof(int) + sizeof(float)));
+  return cols * (sizeof(symbol) + paths * (sizeof(int) + sizeof(score_t)));
 }
 
 double SequenceStream::PathScore(unsigned long long col) const {
@@ -385,7 +387,7 @@ double SequenceStream::PathScore(unsigned long long col) const {
   cell d = matrix->cellDescriptions[row];
   if (d.type != CT_MATCH && d.type != CT_BACKGROUND)
     row = d.parentIndex;
-  return (double)matrix->ScoreAt(col, row) + offset;
+  return ScoreBits((long long)matrix->ScoreAt(col, row) + offset);
 }
 
 void SequenceStream::AppendColumns(Path &p, unsigned long long from,
@@ -578,13 +580,14 @@ void SequenceStream::AddSegment(unsigned long long cut,
     const unsigned long long first =
         TraceInto(c.col, matrix->matchRows[c.order], below);
     std::vector<int> t;
-    std::vector<float> sc;
+    std::vector<score_t> sc;
     double scoreBase = PathScore(first);
     for (unsigned long long x = first; x <= c.col; ++x) {
       t.push_back(matrix->traceback[x]);
-      sc.push_back((float)(PathScore(x) - scoreBase));
+      sc.push_back(
+          (score_t)std::llround((PathScore(x) - scoreBase) * SCORE_SCALE));
     }
-    bytes += t.size() * (sizeof(int) + sizeof(float));
+    bytes += t.size() * (sizeof(int) + sizeof(score_t));
     g.end.push_back(PathCell{Coord(c.col), c.order});
     g.enter.push_back(PathCell{
         Coord(first - 1),
@@ -710,7 +713,7 @@ void SequenceStream::PickedPath(Path &p, const std::vector<size_t> &pick,
     const size_t n = k < last ? g.trace[i].size() : len;
     p.trace.insert(p.trace.end(), g.trace[i].begin(), g.trace[i].begin() + n);
     for (size_t x = 0; x < n; ++x)
-      p.score.push_back(g.scoreBase[i] + g.score[i][x]);
+      p.score.push_back(g.scoreBase[i] + ScoreBits(g.score[i][x]));
   }
   for (size_t k = 0; k <= last && p.seq.size() < p.trace.size(); ++k)
     p.seq.insert(p.seq.end(), segments[k].seq.begin(), segments[k].seq.end());
@@ -937,7 +940,7 @@ void SequenceStream::Shift(unsigned long long cut) {
   shift &= ~1ULL;
   if (shift > 0) {
     // Keep the scores near zero: the background score falls every column.
-    float adjustment = -matrix->HistoryAt(shift, 0);
+    score_t adjustment = -matrix->HistoryAt(shift, 0);
     std::copy(buf->seq + shift, buf->seq + n, buf->seq);
     matrix->ShiftColumns(shift, adjustment);
     offset -= adjustment;
@@ -1022,7 +1025,7 @@ bool SequenceStream::SettledCell(unsigned long first,
     if (wanted(c, r)) {
       coord = c;
       row = r;
-      score = (double)matrix->ScoreAt(x, r) + offset;
+      score = ScoreBits((long long)matrix->ScoreAt(x, r) + offset);
       return true;
     }
   }
@@ -1063,7 +1066,7 @@ bool SequenceStream::SettledCell(unsigned long first,
       const size_t x = (size_t)(c - g.First(i));
       coord = c;
       row = settled[j];
-      score = g.scoreBase[i] + g.score[i][x];
+      score = g.scoreBase[i] + ScoreBits(g.score[i][x]);
       settledSegment = k;
       settledPath = i;
       return true;

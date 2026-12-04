@@ -33,6 +33,7 @@ public:
   bool DoneReadingFile();
 
   unsigned long ReadyWindowsSize();
+  unsigned long WaitingWindowsSize(); // windows free to read into
 
   void SetIsReading(bool value);
 

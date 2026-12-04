@@ -36,9 +36,15 @@ public:
   void Run(Work work, void *arg);
 
   // A helper: joins the team's runs until Dismiss or Close (or *stop).
-  void Help(const std::atomic<bool> *stop = nullptr);
+  // dismissal is Dismissals() when the helper chose this team: a Dismiss
+  // since then sends it away at once.
+  void Help(unsigned long long dismissal,
+            const std::atomic<bool> *stop = nullptr);
   // Every helper leaves (after the run it is in); they may join again.
   void Dismiss();
+  unsigned long long Dismissals() const {
+    return dismissals.load(std::memory_order_acquire);
+  }
   // Helpers may join (a stream started) / no more may, and those in the team
   // have left when Close returns.
   void Open();

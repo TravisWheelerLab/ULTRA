@@ -3,6 +3,7 @@
 //  ultrax
 //
 
+#include "UltraError.hpp"
 #include "FileReader.hpp"
 
 FileReader::FileReader(std::string FASTAFilePath, int mWindows,
@@ -28,8 +29,7 @@ SequenceWindow *FileReader::GetReadyWindow() {
     return fastaReader->GetReadyWindow();
 
   else {
-    fprintf(stderr, "Error: invalid input format type\n");
-    exit(1);
+    ThrowError("Error: invalid input format type");
   }
 
   return NULL;
@@ -80,6 +80,13 @@ void FileReader::SetIsReading(bool value) {
 unsigned long FileReader::ReadyWindowsSize() {
   if (format == FASTA)
     return fastaReader->readyWindows.size();
+
+  return 0;
+}
+
+unsigned long FileReader::WaitingWindowsSize() {
+  if (format == FASTA)
+    return fastaReader->waitingWindows.size();
 
   return 0;
 }

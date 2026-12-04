@@ -3,10 +3,13 @@
 
  */
 
+#include "UltraError.hpp"
 #include "umodel.hpp"
 #include <algorithm>
 #include <cstring>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 /*** UMODEL SCORE ADJUSTMENT METHODS ***/
 
@@ -33,80 +36,156 @@ void UModel::SetATCGProbabilities(float A, float T, float C, float G) {
   backgroundProbabilties[N_G] = G;
 }
 
+namespace {
+
+// log2 of a probability (or ratio of probabilities) in score units: rounded
+// to the nearest unit, and a probability of 0 at ZERO_PROBABILITY_BITS.
+score_t Quantise(double bits) {
+  if (!(bits > ZERO_PROBABILITY_BITS)) // also -inf and NaN (0 / 0)
+    bits = ZERO_PROBABILITY_BITS;
+  return (score_t)std::llround(bits * SCORE_SCALE);
+}
+
+} // namespace
+
 void UModel::CalculateScores() {
+  // In double, then rounded to score units: the scores are exact from here
+  // on (see score_t).
+  double t[4][4];
 
-  // tscore[CT_BACKGROUND][*]
-  tscore[CT_BACKGROUND][CT_BACKGROUND] = log2(1.0 - tp_zeroToMatch);
+  // t[CT_BACKGROUND][*]
+  t[CT_BACKGROUND][CT_BACKGROUND] = log2(1.0 - (double)tp_zeroToMatch);
 
-  float sum = 0.0;
-  for (int i = 0; i < matrix->maxPeriod; ++i) {
-    sum += pow(periodDecay, i);
+  double sum = 0.0;
+  for (unsigned long long i = 0; i < periods; ++i) {
+    sum += pow((double)periodDecay, (double)i);
   }
 
   sum = 1.0 / sum;
-  periodDecayOffset = log2(sum);
-  periodDecay = log2(periodDecay);
+  periodDecayOffset = (float)log2(sum);
+  decayOffsetScore = Quantise(log2(sum));
+  decayScore = Quantise(log2((double)periodDecay));
+  periodDecay = (float)log2((double)periodDecay);
 
   if (adjustForMaximumPeriod) {
-    tscore[CT_BACKGROUND][CT_MATCH] =
-        log2(tp_zeroToMatch / (float)matrix->maxPeriod);
+    t[CT_BACKGROUND][CT_MATCH] =
+        log2((double)tp_zeroToMatch / (double)periods);
   }
 
   else {
-    tscore[CT_BACKGROUND][CT_MATCH] = log2(tp_zeroToMatch);
+    t[CT_BACKGROUND][CT_MATCH] = log2((double)tp_zeroToMatch);
   }
 
-  tscore[CT_BACKGROUND][CT_INSERTION] = NEG_INF;
-  tscore[CT_BACKGROUND][CT_DELETION] = NEG_INF;
+  // t[CT_MATCH][*]
+  t[CT_MATCH][CT_BACKGROUND] = log2((double)tp_matchToZero);
 
-  // tscore[CT_MATCH][*]
-  tscore[CT_MATCH][CT_BACKGROUND] = log2(tp_matchToZero);
+  t[CT_MATCH][CT_MATCH] =
+      log2(1.0 - ((double)tp_matchToZero + (double)tp_matchToInsertion +
+                  (double)tp_matchToDeletion));
+  t[CT_MATCH][CT_INSERTION] = log2((double)tp_matchToInsertion);
+  t[CT_MATCH][CT_DELETION] = log2((double)tp_matchToDeletion);
 
-  tscore[CT_MATCH][CT_MATCH] =
-      log2(1.0 - (tp_matchToZero + tp_matchToInsertion + tp_matchToDeletion));
-  tscore[CT_MATCH][CT_INSERTION] = log2(tp_matchToInsertion);
-  tscore[CT_MATCH][CT_DELETION] = log2(tp_matchToDeletion);
+  // t[CT_INSERTION][*]
+  t[CT_INSERTION][CT_MATCH] = 0;
+  t[CT_INSERTION][CT_INSERTION] = log2((double)tp_consecutiveInsertion);
 
-  // tscore[CT_INSERTION][*]
-  tscore[CT_INSERTION][CT_BACKGROUND] = NEG_INF;
-  tscore[CT_INSERTION][CT_MATCH] = 0;
-  tscore[CT_INSERTION][CT_INSERTION] = log2(tp_consecutiveInsertion);
-  tscore[CT_INSERTION][CT_DELETION] = NEG_INF;
+  // t[CT_DELETION][*]
+  t[CT_DELETION][CT_MATCH] = 0;
+  t[CT_DELETION][CT_DELETION] = log2((double)tp_consecutiveDeletion);
 
-  // tscore[CT_DELETION][*]
-  tscore[CT_DELETION][CT_BACKGROUND] = NEG_INF;
-  tscore[CT_DELETION][CT_MATCH] = 0;
-  tscore[CT_DELETION][CT_INSERTION] = NEG_INF;
-  tscore[CT_DELETION][CT_DELETION] = log2(tp_consecutiveDeletion);
+  for (int a = 0; a < 4; ++a)
+    for (int b = 0; b < 4; ++b)
+      tscore[a][b] = NEG_INF; // transitions the model does not have
+  const int defined[][2] = {
+      {CT_BACKGROUND, CT_BACKGROUND}, {CT_BACKGROUND, CT_MATCH},
+      {CT_MATCH, CT_BACKGROUND},      {CT_MATCH, CT_MATCH},
+      {CT_MATCH, CT_INSERTION},       {CT_MATCH, CT_DELETION},
+      {CT_INSERTION, CT_MATCH},       {CT_INSERTION, CT_INSERTION},
+      {CT_DELETION, CT_MATCH},        {CT_DELETION, CT_DELETION}};
+  for (const auto &d : defined)
+    tscore[d[0]][d[1]] = Quantise(t[d[0]][d[1]]);
 
   for (int i = 1; i < 5; ++i) {
     matchProbabilities[0][i] = backgroundProbabilties[i];
   }
 
   for (int i = 0; i < 5; ++i) {
-    for (int j = 0; j < 5; ++j) {
-      logmp[i][j] = log2(matchProbabilities[i][j]);
-      mscore[i][j] = logmp[i][j];
-      lbp[i][j] = log2(backgroundProbabilties[i] * backgroundProbabilties[j]);
-    }
+    for (int j = 0; j < 5; ++j)
+      mscore[i][j] = Quantise(log2((double)matchProbabilities[i][j]));
 
-    bscore[i] = log2(backgroundProbabilties[i]);
+    bscore[i] = Quantise(log2((double)backgroundProbabilties[i]));
+  }
+}
+
+unsigned long long UModel::MaxExactColumns() const {
+  // The matrix's scores are relative to its first column's background score
+  // (SequenceStream::Shift), so they lie within what paths over its columns
+  // (and the look-backs before them) can gain or lose. A column's best score
+  // rises by at most the largest emission per column (transitions only
+  // lower it), and falls by at most the background's own transition, which
+  // is always open. Every cell of a column is above the background row by
+  // at most a match's exit cost (its transition, the period decay) and an
+  // emission, and below the best by at most its transitions (up to the K
+  // extensions of an indel and P matches after it), period decay and
+  // windows of up to 2P emissions, counted twice for an indel cell's parent
+  // match cell.
+  const double P = (double)periods;
+  long long minDiff = 0, maxDiff = 0, minT = 0;
+  for (int a = 0; a < 5; ++a)
+    for (int b = 0; b < 5; ++b) {
+      long long d = (long long)mscore[a][b] - bscore[b];
+      minDiff = std::min(minDiff, d);
+      maxDiff = std::max(maxDiff, d);
+    }
+  for (int a = 0; a < 4; ++a)
+    for (int b = 0; b < 4; ++b)
+      if (tscore[a][b] != NEG_INF)
+        minT = std::min(minT, (long long)tscore[a][b]);
+  const double K =
+      (double)std::max(insertions, deletions);
+  const double decay = (double)std::llabs((long long)decayScore) * P +
+                       (double)std::llabs((long long)decayOffsetScore);
+  // Per column (rise, fall) and independent of the columns (aboveFixed,
+  // belowFixed)
+  const double rise = (double)maxDiff;
+  const double fall = (double)(-(long long)tscore[CT_BACKGROUND][CT_BACKGROUND]);
+  const double aboveFixed = (double)(-minT) + decay + (double)(-minDiff);
+  const double belowFixed = 2 * ((double)(-minT) * (K + P + 4) + decay +
+                                 (double)(maxDiff - minDiff) * 2 * P);
+  double most = 1e18;
+  if (rise > 0)
+    most = std::min(most, (MAX_SCORE_ABOVE - aboveFixed) / rise);
+  else if (aboveFixed > MAX_SCORE_ABOVE)
+    most = 0;
+  if (fall > 0)
+    most = std::min(most, (MAX_SCORE_BELOW - belowFixed) / fall);
+  else if (belowFixed > MAX_SCORE_BELOW)
+    most = 0;
+  most -= 3 * P; // the look-backs before the first column
+  return most > 0 ? (unsigned long long)most : 0;
+}
+
+void UModel::CheckScoreRange(unsigned long long matrixLength) const {
+  if (matrixLength > MaxExactColumns()) {
+    ThrowError("Error: a matrix of %llu columns is more than these settings "
+               "allow (%llu; see --matrix_buffer)",
+               matrixLength, MaxExactColumns());
   }
 }
 
 // This does not check if index - d > 0
-float UModel::PreviousEmissionScore(SequenceWindow *seq, int index, int order,
+score_t UModel::PreviousEmissionScore(SequenceWindow *seq, int index, int order,
                                     int d) {
 
   int p = index - d;
-  float b = bscore[seq->seq[p]];
+  score_t b = bscore[seq->seq[p]];
 
-  float v = mscore[seq->seq[p - order]][seq->seq[p]];
+  score_t v = mscore[seq->seq[p - order]][seq->seq[p]];
 
   return v - b;
 }
 
-float UModel::EmissionScore(SequenceWindow *seq, int index, int order) {
+score_t UModel::EmissionScore(SequenceWindow *seq, int index, int order) {
 
   symbol s1 = seq->seq[index];
   symbol s2 = seq->seq[index - order];
@@ -115,35 +194,30 @@ float UModel::EmissionScore(SequenceWindow *seq, int index, int order) {
 }
 
 void PositionEmissions::Fill(const symbol *seq, size_t seqLen, size_t upto,
-                             size_t back, const float mscore[5][5],
-                             const float bscore[5]) {
-  // Any bit of mscore or bscore changed (this runs for every column)
-  uint32_t changed = 0;
+                             size_t back, const score_t mscore[5][5],
+                             const score_t bscore[5]) {
+  // mscore or bscore changed (this runs for every column)
+  bool changed = false;
   for (int x = 0; x < 5; ++x) {
-    for (int y = 0; y < 5; ++y) {
-      uint32_t b;
-      memcpy(&b, &mscore[x][y], sizeof(b));
-      changed |= b ^ mscoreBits[x][y];
-    }
-    uint32_t b;
-    memcpy(&b, &bscore[x], sizeof(b));
-    changed |= b ^ bscoreBits[x];
+    for (int y = 0; y < 5; ++y)
+      changed |= mscore[x][y] != mscoreSeen[x][y];
+    changed |= bscore[x] != bscoreSeen[x];
   }
-  if (changed != 0 || values.empty()) {
+  if (changed || values.empty()) {
     for (int x = 0; x < 5; ++x) {
       for (int y = 0; y < 5; ++y) {
-        memcpy(&mscoreBits[x][y], &mscore[x][y], sizeof(uint32_t));
+        mscoreSeen[x][y] = mscore[x][y];
         // diff[x][y] = mscore[x][y] - bscore[y]: the emission score of
-        // symbol y against x, the same float as the general path
+        // symbol y against x, as the general path computes it
         diff[x][y] = mscore[x][y] - bscore[y];
       }
-      memcpy(&bscoreBits[x], &bscore[x], sizeof(uint32_t));
+      bscoreSeen[x] = bscore[x];
     }
     filled = 0;
   }
   if (seqLen > stride) {
     stride = seqLen;
-    values.assign(10 * stride, 0.0f);
+    values.assign(10 * stride, 0);
     symbols.assign(stride, 0);
     filled = 0;
   }
@@ -164,12 +238,12 @@ void PositionEmissions::Fill(const symbol *seq, size_t seqLen, size_t upto,
   for (size_t a = from; a < to; ++a)
     symbols[a] = seq[a];
   for (int y = 0; y < 5; ++y) {
-    float *against = &values[(size_t)y * stride];
+    score_t *against = &values[(size_t)y * stride];
     for (size_t a = from; a < to; ++a)
       against[a] = diff[seq[a]][y];
   }
   for (int x = 0; x < 5; ++x) {
-    float *by = &values[(size_t)(5 + x) * stride];
+    score_t *by = &values[(size_t)(5 + x) * stride];
     for (size_t a = from; a < to; ++a)
       by[a] = diff[x][seq[a]];
   }
@@ -178,16 +252,24 @@ void PositionEmissions::Fill(const symbol *seq, size_t seqLen, size_t upto,
 
 namespace {
 
+#if defined(__GNUC__)
+#define ULTRA_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define ULTRA_UNLIKELY(x) (x)
+#endif
+
 // Updates best / bestFrom with the exits of consecutive rows firstRow.. as the
 // general path does, one at a time, keeping the first strictly greater. The
 // block's maximum only decides whether any exit needs that check, so the
 // result is the same.
-inline void TakeExits(const float *exit, int n, float &best, int &bestFrom,
+inline void TakeExits(const score_t *exit, int n, score_t &best, int &bestFrom,
                       size_t firstRow) {
-  float m = exit[0];
+  score_t m = exit[0];
   for (int l = 1; l < n; ++l)
     m = std::max(m, exit[l]);
-  if (m > best) {
+  // Rarely taken: an indel's exit seldom beats the match cell. Said so that
+  // the compiler keeps the branch rather than doing the update every time.
+  if (ULTRA_UNLIKELY(m > best)) {
     for (int l = 0; l < n; ++l) {
       if (exit[l] > best) {
         best = exit[l];
@@ -210,10 +292,10 @@ struct SteadyOrder {
   size_t cur;
   size_t nIns;
   size_t nDel;
-  float es; // The order's match emission, EmissionScore(i, o)
-  float tInMa;
-  float tDeMa;
-  const float *hO; // This order's history row
+  score_t es; // The order's match emission, EmissionScore(i, o)
+  score_t tInMa;
+  score_t tDeMa;
+  const score_t *hO; // This order's history row
   const PositionEmissions *pe;
 
   // Writes the indel rows of the current column c from the previous column
@@ -224,28 +306,28 @@ struct SteadyOrder {
   __attribute__((noinline))
 #endif
   void
-  Fill(const float *p, float *c, float &bestIn, int &bestFromIn) const {
+  Fill(const score_t *p, score_t *c, score_t &bestIn, int &bestFromIn) const {
     const int L = STEADY_LANES;
-    const float *emitI = pe->Against(seq[i]);
-    float best = bestIn;
+    const score_t *emitI = pe->Against(seq[i]);
+    score_t best = bestIn;
     int bestFrom = bestFromIn;
     // PreviousEmissionScore(i, q, d) = diff[seq[i - d - q]][seq[i - d]]
-    const float *atO = pe->Against(seq[i - o]);
-    float parentO = hO[cur - o];
-    float parentO1 = hO[cur - o - 1];
+    const score_t *atO = pe->Against(seq[i - o]);
+    score_t parentO = hO[cur - o];
+    score_t parentO1 = hO[cur - o - 1];
 
     // Fewer cells than a block, and the cells after the last block, are
     // filled one at a time straight from the arrays.
     if (nIns < (size_t)L) {
       for (size_t k = 1; k <= nIns; ++k) {
         size_t row = r + k;
-        float pr = p[row];
-        float exit = pr + tInMa + es;
+        score_t pr = p[row];
+        score_t exit = pr + tInMa + es;
         if (exit > best) {
           best = exit;
           bestFrom = (int)row;
         }
-        float v = pr;
+        score_t v = pr;
         v -= hO[cur - o - k - 1];
         v += hO[cur - o - k];
         v -= atO[i - 2 * o - k];
@@ -257,20 +339,20 @@ struct SteadyOrder {
       // Index n - k (k = 1..n) of each array: insertion k's match score
       // o + k + 1 and o + k columns back, and its emissions, i - 2o - k
       // against i - o and i - o - k against i.
-      const float *further = &hO[cur - o - 1 - n];
-      const float *nearer = &hO[cur - o - n];
-      const float *eBack = &atO[i - 2 * o - n];
-      const float *eHere = &emitI[i - o - n];
-      const float *pin = &p[r + 1];
-      float *cin = &c[r + 1];
+      const score_t *further = &hO[cur - o - 1 - n];
+      const score_t *nearer = &hO[cur - o - n];
+      const score_t *eBack = &atO[i - 2 * o - n];
+      const score_t *eHere = &emitI[i - o - n];
+      const score_t *pin = &p[r + 1];
+      score_t *cin = &c[r + 1];
       size_t j = 0;
       while (j + L <= n) {
         // Cells j..j + L; the arrays hold them at n - L - j.. in reverse.
         size_t q = n - L - j;
-        float v[STEADY_LANES], exit[STEADY_LANES];
+        score_t v[STEADY_LANES], exit[STEADY_LANES];
         for (int l = 0; l < L; ++l) {
           int x = L - 1 - l;
-          float t = pin[j + l];
+          score_t t = pin[j + l];
           t -= further[q + x];
           t += nearer[q + x];
           t -= eBack[q + x];
@@ -285,30 +367,30 @@ struct SteadyOrder {
       }
       for (; j < n; ++j) {
         size_t k = j + 1;
-        float pr = pin[j];
-        float v = pr;
+        score_t pr = pin[j];
+        score_t v = pr;
         v -= hO[cur - o - k - 1];
         v += hO[cur - o - k];
         v -= atO[i - 2 * o - k];
         v += emitI[i - o - k];
         cin[j] = v;
-        float exit = pr + tInMa + es;
+        score_t exit = pr + tInMa + es;
         TakeExits(&exit, 1, best, bestFrom, r + 1 + j);
       }
     }
 
     if (nDel > 0 && nDel < (size_t)L) {
-      const float *fromO = pe->From(seq[i - o]);
-      const float *from2O = pe->From(seq[i - 2 * o]);
+      const score_t *fromO = pe->From(seq[i - o]);
+      const score_t *from2O = pe->From(seq[i - 2 * o]);
       for (size_t k = 1; k <= nDel; ++k) {
         size_t row = r + nIns + k;
-        float pr = p[row];
-        float exit = pr + tDeMa + es;
+        score_t pr = p[row];
+        score_t exit = pr + tDeMa + es;
         if (exit > best) {
           best = exit;
           bestFrom = (int)row;
         }
-        float v = pr;
+        score_t v = pr;
         v -= parentO1;
         v += parentO;
         v -= atO[i - 2 * o + k];
@@ -321,20 +403,20 @@ struct SteadyOrder {
       size_t n = nDel;
       // Deletion k's emissions: i - 2o + k against i - o and i (index
       // k - 1), and i - k against i - o and i - 2o (index n - k).
-      const float *eAt = &atO[i - 2 * o + 1];
-      const float *eUp = &emitI[i - 2 * o + 1];
-      const float *eByO = &pe->From(seq[i - o])[i - n];
-      const float *eBy2O = &pe->From(seq[i - 2 * o])[i - n];
+      const score_t *eAt = &atO[i - 2 * o + 1];
+      const score_t *eUp = &emitI[i - 2 * o + 1];
+      const score_t *eByO = &pe->From(seq[i - o])[i - n];
+      const score_t *eBy2O = &pe->From(seq[i - 2 * o])[i - n];
       size_t first = r + nIns + 1;
-      const float *pdel = &p[first];
-      float *cdel = &c[first];
+      const score_t *pdel = &p[first];
+      score_t *cdel = &c[first];
       size_t j = 0;
       while (j + L <= n) {
         size_t q = n - L - j;
-        float v[STEADY_LANES], exit[STEADY_LANES];
+        score_t v[STEADY_LANES], exit[STEADY_LANES];
         for (int l = 0; l < L; ++l) {
           int x = L - 1 - l;
-          float t = pdel[j + l];
+          score_t t = pdel[j + l];
           t -= parentO1;
           t += parentO;
           t -= eAt[j + l];
@@ -351,8 +433,8 @@ struct SteadyOrder {
       }
       for (; j < n; ++j) {
         size_t q = n - 1 - j;
-        float pr = pdel[j];
-        float t = pr;
+        score_t pr = pdel[j];
+        score_t t = pr;
         t -= parentO1;
         t += parentO;
         t -= eAt[j];
@@ -360,7 +442,7 @@ struct SteadyOrder {
         t -= eBy2O[q];
         t += eUp[j];
         cdel[j] = t;
-        float exit = pr + tDeMa + es;
+        score_t exit = pr + tDeMa + es;
         TakeExits(&exit, 1, best, bestFrom, first + j);
       }
     }
@@ -374,9 +456,8 @@ struct SteadyOrder {
 
 // Fills the current column for symbol nucIndex of sequence from the previous
 // column, then moves the matrix forward one column. Columns past their
-// warm-up (see SteadyState) are filled by the steady-state kernels, which do
-// the same floating-point operations in the same order as the general path,
-// so the result is identical.
+// warm-up (see SteadyState) are filled by the steady-state kernels, which
+// compute the same sums as the general path, so the result is identical.
 void UModel::CalculateCurrentColumn(SequenceWindow *sequence, int nucIndex,
                                     bool *canBeRepetitive) {
   const symbol *seq = sequence->seq;
@@ -453,7 +534,7 @@ bool UModel::ColumnIsSteady(size_t seqLen, int nucIndex) const {
 void UModel::SteadyColumn(const symbol *seq, size_t i, size_t nOrders) {
   UMatrix *m = matrix;
   const size_t cur = m->currentColumnIndex;
-  float bg = m->ScoreColumn(cur - 1)[0] + tscore[CT_BACKGROUND][CT_BACKGROUND];
+  score_t bg = m->ScoreColumn(cur - 1)[0] + tscore[CT_BACKGROUND][CT_BACKGROUND];
   int bgFrom = 0;
   SteadyOrders(seq, i, cur, 1, nOrders, bg, bgFrom);
   m->ScoreColumn(cur)[0] = bg;
@@ -462,7 +543,7 @@ void UModel::SteadyColumn(const symbol *seq, size_t i, size_t nOrders) {
 }
 
 void UModel::SteadyOrders(const symbol *seq, size_t i, size_t cur,
-                          size_t oFrom, size_t oTo, float &bg, int &bgFrom) {
+                          size_t oFrom, size_t oTo, score_t &bg, int &bgFrom) {
   if (orderBest.size() < matrix->maxPeriod) {
     orderBest.resize(matrix->maxPeriod);
     orderBestFrom.resize(matrix->maxPeriod);
@@ -529,7 +610,7 @@ struct alignas(CACHE_LINE_BYTES) WaveBlock {
 
 struct alignas(CACHE_LINE_BYTES) WaveColumn {
   std::atomic<size_t> arrived{0}; // blocks that have computed the column
-  float bg[WAVE_MAX_BLOCKS];      // their running maxima of the exits
+  score_t bg[WAVE_MAX_BLOCKS];      // their running maxima of the exits
   int bgFrom[WAVE_MAX_BLOCKS];
 };
 
@@ -563,7 +644,7 @@ void UModel::WaveWork(void *arg, size_t k, size_t n) {
   UMatrix *m = u->matrix;
   const size_t count = w->count;
   const size_t nb = w->blocks;
-  const float tBgBg = u->tscore[CT_BACKGROUND][CT_BACKGROUND];
+  const score_t tBgBg = u->tscore[CT_BACKGROUND][CT_BACKGROUND];
   // Its own blocks (none if more threads joined than were planned for)
   size_t homeFrom = 0, homeTo = 0;
   if (k < w->planned) {
@@ -609,7 +690,7 @@ void UModel::WaveWork(void *arg, size_t k, size_t n) {
           break;
       }
       const size_t cur = w->cur0 + j;
-      float bg = -INFINITY;
+      score_t bg = NEG_INF;
       int bgFrom = 0;
       if (pick == 0) // the base: needs column j - 1's row, so lead is 1
         bg = m->history[cur - 1] + tBgBg;
@@ -621,7 +702,7 @@ void UModel::WaveWork(void *arg, size_t k, size_t n) {
       if (col.arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == nb) {
         // The last block of column j: complete its row. Column j - 1's is
         // complete (block 0 waited for it).
-        float best = col.bg[0];
+        score_t best = col.bg[0];
         int from = col.bgFrom[0];
         for (size_t b = 1; b < nb; ++b) {
           if (col.bg[b] > best) {
@@ -707,29 +788,29 @@ void UModel::CalculateColumns(SequenceWindow *sequence, int nucIndex,
 // full blocks. The same operations in the same order, so the same result.
 void UModel::CalculateSteadyColumnFused(const symbol *seq, size_t i,
                                         size_t cur, size_t oFrom, size_t oTo,
-                                        float &bg, int &bgFrom) {
-  const float tBgBg = tscore[CT_BACKGROUND][CT_BACKGROUND];
-  const float tMaBg = tscore[CT_MATCH][CT_BACKGROUND];
-  const float tBgMa = tscore[CT_BACKGROUND][CT_MATCH];
-  const float tMaMa = tscore[CT_MATCH][CT_MATCH];
-  const float tInMa = tscore[CT_INSERTION][CT_MATCH];
-  const float tDeMa = tscore[CT_DELETION][CT_MATCH];
+                                        score_t &bg, int &bgFrom) {
+  const score_t tBgBg = tscore[CT_BACKGROUND][CT_BACKGROUND];
+  const score_t tMaBg = tscore[CT_MATCH][CT_BACKGROUND];
+  const score_t tBgMa = tscore[CT_BACKGROUND][CT_MATCH];
+  const score_t tMaMa = tscore[CT_MATCH][CT_MATCH];
+  const score_t tInMa = tscore[CT_INSERTION][CT_MATCH];
+  const score_t tDeMa = tscore[CT_DELETION][CT_MATCH];
 
   UMatrix *m = matrix;
   const size_t maxIns = m->maxInsertions;
   const size_t maxDel = m->maxDeletions;
   int *ct = m->tracebackColumns[cur];
-  float *c = m->ScoreColumn(cur);
-  const float *p = m->ScoreColumn(cur - 1);
+  score_t *c = m->ScoreColumn(cur);
+  const score_t *p = m->ScoreColumn(cur - 1);
   const size_t stride = m->historyStride;
-  float *history = m->history;
+  score_t *history = m->history;
   // The background (order 0) or order-order match score of the column d >= 1
   // columns back
 #define BACK(order, d) history[(order)*stride + cur - (d)]
 
   // diff[x][y] = mscore[x][y] - bscore[y]: the emission score of symbol y
-  // against x, the same float as the general path computes
-  float diff[5][5];
+  // against x, as the general path computes it
+  score_t diff[5][5];
   for (int x = 0; x < 5; ++x)
     for (int y = 0; y < 5; ++y)
       diff[x][y] = mscore[x][y] - bscore[y];
@@ -743,15 +824,15 @@ void UModel::CalculateSteadyColumnFused(const symbol *seq, size_t i,
     int order = (int)o;
 
     // The match row: first its exit to the background row
-    float score = p[r] + tMaBg;
-    score += (order)*periodDecay;
-    score += periodDecayOffset;
+    score_t score = p[r] + tMaBg;
+    score += Times(decayScore, order);
+    score += decayOffsetScore;
     if (score > bg) {
       bg = score;
       bgFrom = (int)r;
     }
 
-    float zscore;
+    score_t zscore;
     if (immediateTransitionToRepeat) {
       zscore = p[0];
     } else {
@@ -759,10 +840,10 @@ void UModel::CalculateSteadyColumnFused(const symbol *seq, size_t i,
       zscore = o == 1 ? bg : BACK(0, o - 1);
       zscore += tBgBg * order;
     }
-    float es = EMIT(o);
-    float best = zscore + tBgMa + es;
+    score_t es = EMIT(o);
+    score_t best = zscore + tBgMa + es;
     int bestFrom = 0;
-    float stay = p[r] + tMaMa + es;
+    score_t stay = p[r] + tMaMa + es;
     if (stay > best) {
       best = stay;
       bestFrom = (int)r;
@@ -774,20 +855,20 @@ void UModel::CalculateSteadyColumnFused(const symbol *seq, size_t i,
     // This order's match score o and o + 1 columns back. Insertion k reads it
     // o + k and o + k + 1 columns back, so each iteration loads one new value
     // and reuses the previous one.
-    float parentO = BACK(o, o);
-    float parentO1 = BACK(o, o + 1);
-    float nearer = parentO1;
+    score_t parentO = BACK(o, o);
+    score_t parentO1 = BACK(o, o + 1);
+    score_t nearer = parentO1;
     for (size_t k = 1; k <= nIns; ++k) {
       size_t row = r + k;
       size_t per = o + k;
-      float pr = p[row];
-      float exit = pr + tInMa + es;
+      score_t pr = p[row];
+      score_t exit = pr + tInMa + es;
       if (exit > best) {
         best = exit;
         bestFrom = (int)row;
       }
-      float further = BACK(o, per + 1);
-      float v = pr;
+      score_t further = BACK(o, per + 1);
+      score_t v = pr;
       v -= further;
       v += nearer;
       v -= EMIT_BACK(per, o);
@@ -800,13 +881,13 @@ void UModel::CalculateSteadyColumnFused(const symbol *seq, size_t i,
       size_t row = r + nIns + k;
       size_t delOrder = o - k;
       size_t eOrder = 2 * o - k;
-      float pr = p[row];
-      float exit = pr + tDeMa + es;
+      score_t pr = p[row];
+      score_t exit = pr + tDeMa + es;
       if (exit > best) {
         best = exit;
         bestFrom = (int)row;
       }
-      float v = pr;
+      score_t v = pr;
       v -= parentO1;
       v += parentO;
       v -= EMIT_BACK(delOrder, o);
@@ -829,58 +910,58 @@ void UModel::CalculateSteadyColumnFused(const symbol *seq, size_t i,
 // CalculateCurrentColumn for a steady column. The rows are walked in layout
 // order (match row of order o, then its insertions, then its deletions)
 // without looking up each cell's description, and the look-back columns are
-// addressed directly. Every cell does the same floating-point operations in
-// the same order as the general path, and the max into a parent row keeps the
-// first strictly greater score, so the result is identical.
+// addressed directly. Every cell computes the same sums as the general path,
+// and the max into a parent row keeps the first strictly greater score, so
+// the result is identical.
 //
 // Fills the background row and orders 1..nOrders, which must all be steady.
 // With every order this is the whole column; with fewer, the caller fills the
 // remaining rows with CalculateGeneralRows and records the history. Does not
 // move the matrix forward.
 void UModel::CalculateSteadyColumn(const symbol *seq, size_t i, size_t cur,
-                                   size_t oFrom, size_t oTo, float &bg,
+                                   size_t oFrom, size_t oTo, score_t &bg,
                                    int &bgFrom) {
   const PositionEmissions &pe = positionEmissions;
-  const float tBgBg = tscore[CT_BACKGROUND][CT_BACKGROUND];
-  const float tMaBg = tscore[CT_MATCH][CT_BACKGROUND];
-  const float tBgMa = tscore[CT_BACKGROUND][CT_MATCH];
-  const float tMaMa = tscore[CT_MATCH][CT_MATCH];
-  const float tInMa = tscore[CT_INSERTION][CT_MATCH];
-  const float tDeMa = tscore[CT_DELETION][CT_MATCH];
+  const score_t tBgBg = tscore[CT_BACKGROUND][CT_BACKGROUND];
+  const score_t tMaBg = tscore[CT_MATCH][CT_BACKGROUND];
+  const score_t tBgMa = tscore[CT_BACKGROUND][CT_MATCH];
+  const score_t tMaMa = tscore[CT_MATCH][CT_MATCH];
+  const score_t tInMa = tscore[CT_INSERTION][CT_MATCH];
+  const score_t tDeMa = tscore[CT_DELETION][CT_MATCH];
 
   UMatrix *m = matrix;
   const size_t maxIns = m->maxInsertions;
   const size_t maxDel = m->maxDeletions;
   int *ct = m->tracebackColumns[cur];
-  float *c = m->ScoreColumn(cur);
-  const float *p = m->ScoreColumn(cur - 1);
+  score_t *c = m->ScoreColumn(cur);
+  const score_t *p = m->ScoreColumn(cur - 1);
   const size_t stride = m->historyStride;
-  float *history = m->history;
+  score_t *history = m->history;
   const int *matchRows = m->matchRows;
 
   // EmissionScore(i, q) = diff[seq[i - q]][seq[i]]
-  const float *emitI = pe.Against(seq[i]);
+  const score_t *emitI = pe.Against(seq[i]);
 
   // (orderBest and the others are sized by SteadyColumn; each range writes
   // only its own orders' entries.)
-  float *best = orderBest.data();
+  score_t *best = orderBest.data();
   int *bestFrom = orderBestFrom.data();
-  float *es = orderEs.data();
+  score_t *es = orderEs.data();
 
   // Pass 1: every order's match row, from the background row and from
   // itself, and its exit to the background row, in order.
   for (size_t o = oFrom; o <= oTo; ++o) {
     size_t r = matchRows[o];
     int order = (int)o;
-    float score = p[r] + tMaBg;
-    score += (order)*periodDecay;
-    score += periodDecayOffset;
+    score_t score = p[r] + tMaBg;
+    score += Times(decayScore, order);
+    score += decayOffsetScore;
     if (score > bg) {
       bg = score;
       bgFrom = (int)r;
     }
 
-    float zscore;
+    score_t zscore;
     if (immediateTransitionToRepeat) {
       zscore = p[0];
     } else {
@@ -888,10 +969,10 @@ void UModel::CalculateSteadyColumn(const symbol *seq, size_t i, size_t cur,
       zscore = o == 1 ? bg : history[cur - (o - 1)];
       zscore += tBgBg * order;
     }
-    float e = emitI[i - o];
-    float b = zscore + tBgMa + e;
+    score_t e = emitI[i - o];
+    score_t b = zscore + tBgMa + e;
     int from = 0;
-    float stay = p[r] + tMaMa + e;
+    score_t stay = p[r] + tMaMa + e;
     if (stay > b) {
       b = stay;
       from = (int)r;
@@ -909,8 +990,8 @@ void UModel::CalculateSteadyColumn(const symbol *seq, size_t i, size_t cur,
       size_t nIns = std::min(maxIns, o - 1);
       size_t nDel = std::min(maxDel, o - 1);
       size_t r = matchRows[o];
-      float e = es[o];
-      const float *hO = &history[o * stride];
+      score_t e = es[o];
+      const score_t *hO = &history[o * stride];
       if (nIns >= STEADY_LANES || nDel >= STEADY_LANES) {
         SteadyOrder cells = {seq, i,    o,     r,     cur, nIns,
                              nDel, e,   tInMa, tDeMa, hO,  &pe};
@@ -918,18 +999,18 @@ void UModel::CalculateSteadyColumn(const symbol *seq, size_t i, size_t cur,
         continue;
       }
       // Fewer cells than a block: one at a time, inline
-      const float *atO = pe.Against(seq[i - o]);
-      float b = best[o];
+      const score_t *atO = pe.Against(seq[i - o]);
+      score_t b = best[o];
       int fromRow = bestFrom[o];
       for (size_t k = 1; k <= nIns; ++k) {
         size_t row = r + k;
-        float pr = p[row];
-        float exit = pr + tInMa + e;
+        score_t pr = p[row];
+        score_t exit = pr + tInMa + e;
         if (exit > b) {
           b = exit;
           fromRow = (int)row;
         }
-        float v = pr;
+        score_t v = pr;
         v -= hO[cur - o - k - 1];
         v += hO[cur - o - k];
         v -= atO[i - 2 * o - k];
@@ -937,19 +1018,19 @@ void UModel::CalculateSteadyColumn(const symbol *seq, size_t i, size_t cur,
         c[row] = v;
       }
       if (nDel > 0) {
-        float parentO = hO[cur - o];
-        float parentO1 = hO[cur - o - 1];
-        const float *byO = pe.From(seq[i - o]);
-        const float *by2O = pe.From(seq[i - 2 * o]);
+        score_t parentO = hO[cur - o];
+        score_t parentO1 = hO[cur - o - 1];
+        const score_t *byO = pe.From(seq[i - o]);
+        const score_t *by2O = pe.From(seq[i - 2 * o]);
         for (size_t k = 1; k <= nDel; ++k) {
           size_t row = r + nIns + k;
-          float pr = p[row];
-          float exit = pr + tDeMa + e;
+          score_t pr = p[row];
+          score_t exit = pr + tDeMa + e;
           if (exit > b) {
             b = exit;
             fromRow = (int)row;
           }
-          float v = pr;
+          score_t v = pr;
           v -= parentO1;
           v += parentO;
           v -= atO[i - 2 * o + k];
@@ -980,11 +1061,11 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
                                   int startRow) {
   bool cbr = false; // can be repetitive: the next character may be in a
                     // repeat
-  float bestRepeatScore = NEG_INF;
+  score_t bestRepeatScore = NEG_INF;
 
   cell *desc = matrix->cellDescriptions;
-  float *p = matrix->previousScoreColumn;
-  float *c = matrix->currentScoreColumn;
+  score_t *p = matrix->previousScoreColumn;
+  score_t *c = matrix->currentScoreColumn;
 
   int *ct = matrix->currentTracebackColumn;
 
@@ -1013,9 +1094,9 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
       // Check to see if match->none is a better score than none->none
       int parentIndex = desc[row].parentIndex;
       int order = desc[row].order;
-      float score = p[row] + tscore[CT_MATCH][CT_BACKGROUND];
-      score += (order)*periodDecay;
-      score += periodDecayOffset;
+      score_t score = p[row] + tscore[CT_MATCH][CT_BACKGROUND];
+      score += Times(decayScore, order);
+      score += decayOffsetScore;
 
       if (score > c[parentIndex]) {
         c[parentIndex] = score;
@@ -1036,7 +1117,7 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
       // Unless immediateTransitionToRepeat, enter from the background row
       // order - 1 columns back, paying order background transitions
 
-      float zscore = 0.0;
+      score_t zscore = 0;
 
       if (immediateTransitionToRepeat) {
         zscore = p[0];
@@ -1047,7 +1128,7 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
         zscore += tscore[CT_BACKGROUND][CT_BACKGROUND] * order;
       }
 
-      float es = EmissionScore(sequence, nucIndex, order);
+      score_t es = EmissionScore(sequence, nucIndex, order);
 
       score = zscore + tscore[CT_BACKGROUND][CT_MATCH] + es;
 
@@ -1080,7 +1161,7 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
       if (matind > minIndex) {
 
         // Check to see if the match state should transition from here
-        float score = p[row] + tscore[CT_INSERTION][CT_MATCH] +
+        score_t score = p[row] + tscore[CT_INSERTION][CT_MATCH] +
                       EmissionScore(sequence, nucIndex, order);
         if (score > c[parentIndex]) {
           c[parentIndex] = score;
@@ -1107,7 +1188,7 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
 
       // The cell's first column: computed from its match score
       else if (matind == minIndex) {
-        float score = FirstInsertionScore(
+        score_t score = FirstInsertionScore(
             sequence, nucIndex, matrix->PreviousScore(parentIndex, peridocity),
             desc[row]);
         c[row] = score;
@@ -1135,7 +1216,7 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
 
         // Check to see if the match state can transition from the del
         // state
-        float score = p[row] + tscore[CT_DELETION][CT_MATCH] +
+        score_t score = p[row] + tscore[CT_DELETION][CT_MATCH] +
                       EmissionScore(sequence, nucIndex, order);
         if (score > c[parentIndex]) {
           c[parentIndex] = score;
@@ -1160,7 +1241,7 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
       }
 
       else if (matind == minIndex) {
-        float score = FirstDeletionScore(
+        score_t score = FirstDeletionScore(
             sequence, nucIndex, matrix->PreviousScore(parentIndex, order),
             desc[row]);
         c[row] = score;
@@ -1185,11 +1266,11 @@ void UModel::CalculateGeneralRows(SequenceWindow *sequence, int nucIndex,
 void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
   bool cbr = false; // can be repetitive: the next character may be in a
                     // repeat
-  float bestRepeatScore = NEG_INF;
+  score_t bestRepeatScore = NEG_INF;
 
   cell *desc = matrix->cellDescriptions;
-  float *p = matrix->previousScoreColumn;
-  float *c = matrix->currentScoreColumn;
+  score_t *p = matrix->previousScoreColumn;
+  score_t *c = matrix->currentScoreColumn;
 
   int *ct = matrix->currentTracebackColumn;
 
@@ -1218,9 +1299,9 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
       // Check to see if match->none is a better score than none->none
       int parentIndex = desc[row].parentIndex;
       int order = desc[row].order;
-      float score = p[row] + tscore[CT_MATCH][CT_BACKGROUND];
-      score += (order)*periodDecay;
-      score += periodDecayOffset;
+      score_t score = p[row] + tscore[CT_MATCH][CT_BACKGROUND];
+      score += Times(decayScore, order);
+      score += decayOffsetScore;
 
       if (score > c[parentIndex]) {
         c[parentIndex] = score;
@@ -1241,7 +1322,7 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
       // Unless immediateTransitionToRepeat, enter from the background row
       // order - 1 columns back, paying order background transitions
 
-      float zscore = 0.0;
+      score_t zscore = 0;
 
       if (immediateTransitionToRepeat) {
         zscore = p[0];
@@ -1252,7 +1333,7 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
         zscore += tscore[CT_BACKGROUND][CT_BACKGROUND] * order;
       }
 
-      float es = 0;
+      score_t es = 0;
 
       score = zscore + tscore[CT_BACKGROUND][CT_MATCH] + es;
 
@@ -1285,7 +1366,7 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
       if (matind > minIndex) {
 
         // Check to see if the match state should transition from here
-        float score = p[row] + tscore[CT_INSERTION][CT_MATCH];
+        score_t score = p[row] + tscore[CT_INSERTION][CT_MATCH];
         if (score > c[parentIndex]) {
           c[parentIndex] = score;
           ct[desc[row].order] = row;
@@ -1306,24 +1387,22 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
 
       // The cell's first column: computed from its match score
       else if (matind == minIndex) {
-        float score = matrix->PreviousScore(
+        score_t score = matrix->PreviousScore(
             parentIndex,
             peridocity); // The match score this insertion comes from
-        score += 0.0;    // The emission score of the actual insertion = 0
-                         // = bscore[n] - bscore[n]
+        // (The emission score of the inserted bases is 0
+        // = bscore[n] - bscore[n].)
 
         // Transition cost
         score += tscore[CT_MATCH][CT_INSERTION];
-        // The extensions of an insertion of more than one base. Skipped for one
-        // base: t * 0 is NaN when t = -inf (--ii 0), which would rule out
-        // single-base insertions too.
+        // The extensions of an insertion of more than one base
         if (desc[row].indelNumber > 1)
-          score += tscore[CT_INSERTION][CT_INSERTION] *
-                   (float)(desc[row].indelNumber - 1);
+          score += Times(tscore[CT_INSERTION][CT_INSERTION],
+                         desc[row].indelNumber - 1);
         // The bases after an indel are matches, so they pay the match to match
         // transition (a cheaper one lets a path at period P - 1 with an
         // insertion in every copy outscore the true period P of a long unit).
-        score += (double)tscore[CT_MATCH][CT_MATCH] * (float)order;
+        score += Times(tscore[CT_MATCH][CT_MATCH], order);
 
         c[row] = score;
 
@@ -1350,7 +1429,7 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
 
         // Check to see if the match state can transition from the del
         // state
-        float score = p[row] + tscore[CT_DELETION][CT_MATCH];
+        score_t score = p[row] + tscore[CT_DELETION][CT_MATCH];
         if (score > c[parentIndex]) {
           c[parentIndex] = score;
           ct[desc[row].order] = row;
@@ -1368,15 +1447,15 @@ void UModel::CalculateCurrentColumnWithoutEmission(bool *canBeRepetitive) {
       else if (matind == minIndex) {
 
         // Get the match state score
-        float score = matrix->PreviousScore(parentIndex, order);
+        score_t score = matrix->PreviousScore(parentIndex, order);
 
         // Calculate transition score
         score += tscore[CT_MATCH][CT_DELETION];
-        // As for insertions (--dd 0)
+        // The extensions of a deletion of more than one base
         if (indelNum > 1)
-          score += tscore[CT_DELETION][CT_DELETION] * (float)(indelNum - 1);
+          score += Times(tscore[CT_DELETION][CT_DELETION], indelNum - 1);
         // As for insertions
-        score += (double)tscore[CT_MATCH][CT_MATCH] * (float)order;
+        score += Times(tscore[CT_MATCH][CT_MATCH], order);
 
         c[row] = score;
 
@@ -1426,7 +1505,7 @@ void UModel::ReanchorIndelCellsRange(SequenceWindow *sequence, size_t oFrom,
   UMatrix *m = matrix;
   const unsigned long long col = m->previousColumnIndex;
   const int nucIndex = (int)col - 1; // the symbol of column col
-  float *f = m->ScoreColumn(col);
+  score_t *f = m->ScoreColumn(col);
   cell *desc = m->cellDescriptions;
   const unsigned long long rowFrom = m->matchRows[oFrom];
   const unsigned long long rowTo =
@@ -1455,22 +1534,20 @@ void UModel::ReanchorIndelCellsRange(SequenceWindow *sequence, size_t oFrom,
 // from the match score it comes from (order + indelNumber columns back), as
 // in the first column the cell can be in. Later columns update it from the
 // column before instead.
-float UModel::FirstInsertionScore(SequenceWindow *sequence, int nucIndex,
-                                  float parentScore, const cell &d) {
+score_t UModel::FirstInsertionScore(SequenceWindow *sequence, int nucIndex,
+                                  score_t parentScore, const cell &d) {
   int order = d.order;
   int periodicity = order + d.indelNumber;
   // The emission score of the inserted bases is 0 (= bscore - bscore).
-  float score = parentScore;
+  score_t score = parentScore;
   score += tscore[CT_MATCH][CT_INSERTION];
-  // The extensions of an insertion of more than one base. Skipped for one base:
-  // t * 0 is NaN when t = -inf (--ii 0), which would rule out single-base
-  // insertions too.
+  // The extensions of an insertion of more than one base
   if (d.indelNumber > 1)
-    score += tscore[CT_INSERTION][CT_INSERTION] * (float)(d.indelNumber - 1);
+    score += Times(tscore[CT_INSERTION][CT_INSERTION], d.indelNumber - 1);
   // The bases after an indel are matches, so they pay the match to match
   // transition (a cheaper one lets a path at period P - 1 with an insertion in
   // every copy outscore the true period P of a long unit).
-  score += (double)tscore[CT_MATCH][CT_MATCH] * (float)order;
+  score += Times(tscore[CT_MATCH][CT_MATCH], order);
   // Emission scores of the J states
   for (int j = 0; j < order; ++j)
     score += EmissionScore(sequence, nucIndex - j, periodicity);
@@ -1479,19 +1556,19 @@ float UModel::FirstInsertionScore(SequenceWindow *sequence, int nucIndex,
 
 // As FirstInsertionScore, for deletion cell d (its match score is order
 // columns back).
-float UModel::FirstDeletionScore(SequenceWindow *sequence, int nucIndex,
-                                 float parentScore, const cell &d) {
+score_t UModel::FirstDeletionScore(SequenceWindow *sequence, int nucIndex,
+                                 score_t parentScore, const cell &d) {
   int order = d.order;
   int indelNum = d.indelNumber;
   int delOrder = order - indelNum;
   int EOrder = 2 * order - indelNum;
-  float score = parentScore;
+  score_t score = parentScore;
   score += tscore[CT_MATCH][CT_DELETION];
-  // As for insertions (--dd 0)
+  // The extensions of a deletion of more than one base
   if (indelNum > 1)
-    score += tscore[CT_DELETION][CT_DELETION] * (float)(indelNum - 1);
+    score += Times(tscore[CT_DELETION][CT_DELETION], indelNum - 1);
   // As for insertions
-  score += (double)tscore[CT_MATCH][CT_MATCH] * (float)order;
+  score += Times(tscore[CT_MATCH][CT_MATCH], order);
   // Deletion state emission scores
   for (int j = 0; j < order - indelNum; ++j)
     score += EmissionScore(sequence, nucIndex - order + 1 + j, delOrder);
@@ -1504,12 +1581,19 @@ float UModel::FirstDeletionScore(SequenceWindow *sequence, int nucIndex,
 /*** UMODEL CLASS MANAGEMENT ***/
 
 UModel::UModel(int maxPeriod, int maxInsertions, int maxDeletions,
-               int matrixLength) {
-
+               int matrixLength)
+    : UModel(maxPeriod, maxInsertions, maxDeletions) {
   this->matrix =
       new UMatrix(maxPeriod, maxInsertions, maxDeletions, matrixLength);
+}
+
+UModel::UModel(int maxPeriod, int maxInsertions, int maxDeletions) {
+  // As UMatrix counts them
+  periods = (unsigned long long)maxPeriod;
+  insertions = maxInsertions > 0 ? (unsigned long long)maxInsertions : 0;
+  deletions = maxDeletions > 0 ? (unsigned long long)maxDeletions : 0;
+  this->matrix = nullptr;
   CalculateScores();
-  // Initialize score distributions here
 }
 
 UModel::~UModel() {

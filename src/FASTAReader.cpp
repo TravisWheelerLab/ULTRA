@@ -3,6 +3,7 @@
 //  ultraP
 //
 
+#include "UltraError.hpp"
 #include "FASTAReader.hpp"
 
 bool FASTAReader::ReadSpecialLine() {
@@ -176,13 +177,11 @@ FASTAReader::FASTAReader(std::string filePath, int mxWindows,
   isReading = false;
 
   if (pthread_mutex_init(&waitingLock, NULL) != 0) {
-    fprintf(stderr, "Failed to create waiting mutex. Exiting.\n");
-    exit(1);
+    ThrowError("Failed to create waiting mutex.");
   }
 
   if (pthread_mutex_init(&readyLock, NULL) != 0) {
-    fprintf(stderr, "Failed to create ready mutex. Exiting.\n");
-    exit(1);
+    ThrowError("Failed to create ready mutex.");
   }
 
   windows.reserve(mxWindows + 1);
@@ -202,8 +201,7 @@ FASTAReader::FASTAReader(std::string filePath, int mxWindows,
 
   file.open(filePath, std::ios::in);
   if (!file.is_open()) {
-    fprintf(stderr, "Unable to open file: %s\n", filePath.c_str());
-    exit(1);
+    ThrowError("Unable to open file: %s", filePath.c_str());
   }
 
   line.reserve(4086);

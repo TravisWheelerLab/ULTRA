@@ -34,8 +34,10 @@ public:
 
   int repeatPeriod;
 
-  float startScore;
-  float endScore;
+  // In bits, relative to where the path this repeat was found on starts
+  // (exact: see score_t)
+  double startScore;
+  double endScore;
   float regionScore;
   float *scores;
 

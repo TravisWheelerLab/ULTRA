@@ -23,51 +23,54 @@
 //  from the prefix sums (and Qi, Qd re-anchored). Inside arrays this leaves
 //  a few dozen orders' cells per column out of P (i + d).
 //
-//  Every value is the same sum as the full kernel's, so the result is exact
-//  in exact arithmetic (bit-identical with scores in multiples of 2^-10);
-//  in floats the cells differ from the full kernel's telescoped ones by
-//  rounding only, and the bound keeps a margin of a few units in the last
-//  place of the scores involved.
+//  Every value is the same sum as the full kernel's, and scores are exact
+//  integers (see score_t), so the cells it computes are the full kernel's
+//  and the bound is exact. The prefix sums and the bound are kept in 64
+//  bits: they grow with the walk.
 //
 
 #ifndef SparseWalk_hpp
 #define SparseWalk_hpp
 
 #include <algorithm>
-#include <cfloat>
-#include <cmath>
+#include <climits>
 #include <vector>
 
 #include "umatrix.hpp"
 #include "umodel.hpp"
 
+// Above any bound of SparseWalk (a bound not set yet)
+const long long SPARSE_WALK_INF = LLONG_MAX / 4;
+
 struct SparseWalk {
-  typedef float F;
+  typedef score_t F;
+  typedef long long W; // prefix sums and bounds
   UModel *m = nullptr;
   UMatrix *x = nullptr;
   size_t P = 0, Q = 0, D = 0, L = 0, R = 0, HP = 0; // HP: H row length
   F diff[5][5];
-  double dc = 0;
+  W dc = 0;
   // M_o(s) <= M_o(s + 1) + beta (its stay candidate): the insertion parents
   // M_o(t - o - k) are at most M_o(t - o) + k * beta
-  double beta = 0;
+  W beta = 0;
   F tBgBg, tMaBg, tBgMa, tMaMa, tInMa, tDeMa, decayOff;
   // emissions by coordinate: E[y][slot] = diff[seq at coordinate][y], each
   // written at slot and slot + R so that any R entries back are contiguous
   std::vector<F> E[5];
   std::vector<F> Bg; // background row by coordinate, likewise
-  std::vector<double> S; // D rows of Q prefix sums, by coordinate % D
+  std::vector<W> S; // D rows of Q prefix sums, by coordinate % D
   // Per column: the H rows of the insertion parents and the prefix-sum rows
   // of the deletion windows, entry k for the k-th insertion or deletion
   std::vector<const F *> hI;
-  std::vector<const double *> rK;
+  std::vector<const W *> rK;
   // H[(col + o) % L][o] = M_o(col). L must be at least P + ins + 1: a
   // column reads M_o up to o + ins columns back, and Start fills L - 1.
   std::vector<F> H;
-  std::vector<F> stay, mm, Mp, Mc, exK, frK, rI, rD, t0, ex;
+  std::vector<F> stay, Mp, Mc, exK, frK, ex;
+  std::vector<W> rI, rD, t0;
   std::vector<int> from, rows;
   std::vector<int> need;
-  std::vector<double> tauI, tauD;
+  std::vector<W> tauI, tauD;
   long long epoch = 0, last = -1; // coordinate of the last column
 
   void Init(UModel *model) {
@@ -86,45 +89,43 @@ struct SparseWalk {
     tMaMa = m->tscore[CT_MATCH][CT_MATCH];
     tInMa = m->tscore[CT_INSERTION][CT_MATCH];
     tDeMa = m->tscore[CT_DELETION][CT_MATCH];
-    decayOff = m->periodDecayOffset;
-    double lo = 1e30, hi = -1e30;
+    decayOff = m->decayOffsetScore;
+    W lo = LLONG_MAX, hi = LLONG_MIN;
     for (int a = 0; a < 5; ++a)
       for (int b = 0; b < 5; ++b) {
         diff[a][b] = m->mscore[a][b] - m->bscore[b];
-        lo = std::min(lo, (double)diff[a][b]);
-        hi = std::max(hi, (double)diff[a][b]);
+        lo = std::min(lo, (W)diff[a][b]);
+        hi = std::max(hi, (W)diff[a][b]);
       }
     dc = hi - lo;
-    beta = -(double)m->tscore[CT_MATCH][CT_MATCH] - lo;
+    beta = -(W)m->tscore[CT_MATCH][CT_MATCH] - lo;
     for (int y = 0; y < 5; ++y) E[y].assign(2 * R, 0);
     Bg.assign(2 * R, 0);
-    S.assign(D * Q, 0.0);
+    S.assign(D * Q, 0);
     HP = P + 16;
     H.assign(L * HP, 0);
     Mp.assign(P, 0); Mc.assign(P, 0); exK.assign(P, 0); frK.assign(P, 0);
-    rI.assign(P, INFINITY); rD.assign(P, INFINITY); t0.assign(P, 0);
-    ex.assign(P, 0); mm.assign(P, 0); stay.assign(P, 0); from.assign(P, 0); rows.assign(P, 0); need.assign(P, 0);
+    rI.assign(P, SPARSE_WALK_INF); rD.assign(P, SPARSE_WALK_INF); t0.assign(P, 0);
+    ex.assign(P, 0); stay.assign(P, 0); from.assign(P, 0); rows.assign(P, 0); need.assign(P, 0);
     for (size_t o = 1; o < P; ++o) {
-      exK[o] = (F)(int)o * m->periodDecay;
-      frK[o] = tBgBg * (F)(int)o;
+      exK[o] = UModel::Times(m->decayScore, (long long)o);
+      frK[o] = UModel::Times(tBgBg, (long long)o);
       rows[o] = (int)x->matchRows[o];
     }
     size_t K = std::max(x->maxInsertions, x->maxDeletions) + 1;
     tauI.assign(K, 0); tauD.assign(K, 0);
     for (size_t k = 1; k < K; ++k) {
-      F s = 0;
-      s += m->tscore[CT_MATCH][CT_INSERTION];
-      if (k > 1) s += m->tscore[CT_INSERTION][CT_INSERTION] * (F)(k - 1);
+      W s = m->tscore[CT_MATCH][CT_INSERTION];
+      if (k > 1) s += UModel::Times(m->tscore[CT_INSERTION][CT_INSERTION], (long long)k - 1);
       tauI[k] = s;
-      F d = 0;
-      d += m->tscore[CT_MATCH][CT_DELETION];
-      if (k > 1) d += m->tscore[CT_DELETION][CT_DELETION] * (F)(k - 1);
+      W d = m->tscore[CT_MATCH][CT_DELETION];
+      if (k > 1) d += UModel::Times(m->tscore[CT_DELETION][CT_DELETION], (long long)k - 1);
       tauD[k] = d;
     }
   }
   // descending: coordinate a - o is at Slot(a) + o (or + o - R, written twice)
   size_t Slot(long long a) const { return R - 1 - (size_t)(a % (long long)R); }
-  double *SRow(long long a) { return &S[(size_t)(a % (long long)D) * Q]; }
+  W *SRow(long long a) { return &S[(size_t)(a % (long long)D) * Q]; }
   void PutSymbol(long long a, symbol s) {
     size_t k = Slot(a);
     for (int y = 0; y < 5; ++y) E[y][k] = E[y][k + R] = diff[s][y];
@@ -132,11 +133,11 @@ struct SparseWalk {
   void PutBg(long long a, F v) { size_t k = Slot(a); Bg[k] = Bg[k + R] = v; }
   void PushS(long long a, symbol y, bool first) {
     const size_t Q = this->Q;
-    double *__restrict n = SRow(a);
-    const double *__restrict p = SRow(a - 1);
+    W *__restrict n = SRow(a);
+    const W *__restrict p = SRow(a - 1);
     const F *__restrict ey = &E[y][Slot(a)];
     if (first) { for (size_t q = 1; q < Q; ++q) n[q] = 0; return; }
-    for (size_t q = 1; q < Q; ++q) n[q] = p[q] + (double)ey[q];
+    for (size_t q = 1; q < Q; ++q) n[q] = p[q] + (W)ey[q];
   }
 
   // Whether the column of buffer index i can be computed by this kernel:
@@ -164,7 +165,7 @@ struct SparseWalk {
     for (size_t j = 0; j + 1 < L; ++j)
       for (size_t o = 1; o < P; ++o)
         H[(size_t)((a - (long long)j + (long long)o) % (long long)L) * HP + o] = x->HistoryAt(prev - j, (int)o);
-    for (size_t o = 1; o < P; ++o) { Mp[o] = x->HistoryAt(prev, (int)o); rI[o] = rD[o] = INFINITY; t0[o] = 0; }
+    for (size_t o = 1; o < P; ++o) { Mp[o] = x->HistoryAt(prev, (int)o); rI[o] = rD[o] = SPARSE_WALK_INF; t0[o] = 0; }
     epoch = a;
     last = a;
   }
@@ -201,11 +202,11 @@ struct SparseWalk {
     }
     const F off = decayOff, tmb = tMaBg;
     for (size_t o = 2; o < P; ++o) { F s = mp[o] + tmb; s += ek[o]; s += off; exv[o] = s; }
-    F mx = -INFINITY;
+    F mx = NEG_INF;
     {
       // 8 running maxima (max is exact, so the order does not matter)
       F m8[8];
-      for (int l = 0; l < 8; ++l) m8[l] = -INFINITY;
+      for (int l = 0; l < 8; ++l) m8[l] = NEG_INF;
       size_t o = 2;
       for (; o + 8 <= P; o += 8)
         for (int l = 0; l < 8; ++l) m8[l] = m8[l] > exv[o + l] ? m8[l] : exv[o + l];
@@ -223,16 +224,16 @@ struct SparseWalk {
     const F *hD = hrow(0);
     // (one row per insertion, as many as -i: hI and rK are sized in Init)
     for (size_t k = 1; k <= maxIns; ++k) hI[k] = hrow(k);
-    const F apf = (F)(ap - epoch), dcf = (F)dc;
+    const W apw = ap - epoch;
     {
       F *__restrict mc = Mc.data();
       int *__restrict nd = need.data();
       const F *__restrict fk = frK.data();
-      const F *__restrict ri = rI.data();
-      const F *__restrict rd = rD.data();
-      const F *__restrict tz = t0.data();
-      const F tbm = tBgMa, tmm = tMaMa, tim = tInMa, tdm = tDeMa;
-      const F eps = 32 * FLT_EPSILON;
+      const W *__restrict ri = rI.data();
+      const W *__restrict rd = rD.data();
+      const W *__restrict tz = t0.data();
+      const F tbm = tBgMa, tmm = tMaMa;
+      const W tim = tInMa, tdm = tDeMa;
       const F *__restrict bqr = bq;
       const F *__restrict esr = es;
       const F *__restrict hd = hD;
@@ -245,23 +246,22 @@ struct SparseWalk {
         F sN = mp[o] + tmm;
         F s = sN + esr[o];
         mc[o] = s > f ? s : f;
-        stv[o] = s > f ? 1.0f : 0.0f;
+        stv[o] = s > f ? 1 : 0;
         limv[o] = fN > sN ? fN : sN;
       }
       for (size_t o = 2; o < P; ++o) {
-        F lim = limv[o];
-        F drift = (apf - tz[o]) * dcf;
-        F bI = hd[o] + (ri[o] + drift) + tim;
-        F bD = hd[o] + (rd[o] + 2 * drift) + tdm;
-        F bb = bI > bD ? bI : bD;
-        F al = lim < 0 ? -lim : lim;
-        F ai = ri[o] < 0 ? -ri[o] : ri[o], ad = rd[o] < 0 ? -rd[o] : rd[o];
-        F mar = eps * (al + ai + ad + 2 * drift + 1);
-        nd[o] = bb >= lim - mar ? 1 : 0;
+        const W lim = limv[o];
+        const W drift = (apw - tz[o]) * dc;
+        const W bI = (W)hd[o] + (ri[o] + drift) + tim;
+        const W bD = (W)hd[o] + (rd[o] + 2 * drift) + tdm;
+        const W bb = bI > bD ? bI : bD;
+        // An exit needs to be strictly greater than lim (plus the emission
+        // both add); this also computes the cells when it could only tie.
+        nd[o] = bb >= lim ? 1 : 0;
       }
     }
     // exact indel exits where needed
-    const double *r1 = SRow(ap);
+    const W *r1 = SRow(ap);
     const size_t sh = (size_t)(ap % (long long)D); // row of ap
     auto sback = [&](size_t back) { return &S[(sh >= back ? sh - back : sh + D - back) * Q]; };
     for (size_t k = 1; k <= x->maxDeletions; ++k) rK[k] = sback(k);
@@ -272,31 +272,30 @@ struct SparseWalk {
       const F e = es[o];
       F best = Mc[o];
       int bf = stay[o] != 0 ? (int)r : 0;
-      double ri = -1e300, rd = -1e300;
-      const double *rO1 = sback(o);
-      const double oMa = (double)(tMaMa * (F)(int)o);
+      W ri = -SPARSE_WALK_INF, rd = -SPARSE_WALK_INF;
+      const W *rO1 = sback(o);
+      const W oMa = UModel::Times(tMaMa, (long long)o);
       for (size_t k = 1; k <= nIns; ++k) {
         const F par = hI[k][o];
-        double rel = tauI[k] + oMa + (r1[o + k] - rO1[o + k]);
-        F v = (F)((double)par + rel);
+        W rel = tauI[k] + oMa + (r1[o + k] - rO1[o + k]);
+        F v = (F)((W)par + rel);
         F exv2 = v + tInMa + e;
         if (exv2 > best) { best = exv2; bf = (int)(r + k); }
-        ri = std::max(ri, (double)v - par + (double)k * beta);
+        ri = std::max(ri, (W)v - par + (W)k * beta);
       }
       const F parD = hD[o];
       for (size_t k = 1; k <= nDel; ++k) {
-        const double *rk1 = rK[k];
-        double rel = tauD[k] + oMa + (rk1[o - k] - rO1[o - k]) + (r1[2 * o - k] - rk1[2 * o - k]);
-        F v = (F)((double)parD + rel);
+        const W *rk1 = rK[k];
+        W rel = tauD[k] + oMa + (rk1[o - k] - rO1[o - k]) + (r1[2 * o - k] - rk1[2 * o - k]);
+        F v = (F)((W)parD + rel);
         F exv2 = v + tDeMa + e;
         if (exv2 > best) { best = exv2; bf = (int)(r + nIns + k); }
-        rd = std::max(rd, (double)v - parD);
+        rd = std::max(rd, (W)v - parD);
       }
       Mc[o] = best; from[o] = bf;
-      // relative parts rounded up so that the bound stays an upper bound
-      rI[o] = std::nextafter((F)ri, INFINITY);
-      rD[o] = std::nextafter((F)rd, INFINITY);
-      t0[o] = apf;
+      rI[o] = ri;
+      rD[o] = rd;
+      t0[o] = apw;
     }
     // store
     const size_t ha = (size_t)(a % (long long)L);
@@ -316,7 +315,7 @@ struct SparseWalk {
   // The match rows of the matrix's last column, so that the full kernel can
   // go on (after UModel::ReanchorIndelCells for its indel rows).
   void Finish() {
-    float *c = x->ScoreColumn(x->previousColumnIndex);
+    score_t *c = x->ScoreColumn(x->previousColumnIndex);
     for (size_t o = 1; o < P; ++o) c[rows[o]] = Mp[o];
   }
 };

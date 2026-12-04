@@ -118,7 +118,7 @@ ultra -p 500 -t 8 -i 3 -d 3 -o <output file> <input file>
 ultra -p 2000 -t 8 -i 2 -d 2 -o <output file> <input file>
 ```
 
-Memory grows with `-p` and `-t` (the last command needs about 11.5 GB); add `--mem` to a command to see what it needs.
+Memory grows with `-p` and `-t` (the last command needs at least 11.5 GB, and more inside long satellite arrays); add `--mem` to a command to see what it needs.
 
 </details>
 
@@ -129,7 +129,7 @@ ULTRA now reads each sequence as one continuous stream instead of overlapping wi
 
 - `--win_size`, `--overlap`, `--windows` and `--show_wid` were removed, and `-r`/`--read_all` is ignored.
 - `--matrix_buffer` sets how many sequence positions of the model's matrix each thread keeps in memory. To see the memory a run needs without running it, add `--mem` to the command.
-- With `-t` above 1, results can differ slightly from run to run: scores in their last digits and, where two answers score almost the same, occasionally a repeat's boundary or period.
+- Output is the same for any `-t`. It is also the same for any `--matrix_buffer`, unless `--stream_stats` reports forced commits.
 
 </details>
 
