@@ -149,7 +149,7 @@ public:
     double scoreBefore = 0;   // true score of the column before element 0
     std::vector<symbol> seq;
     std::vector<int> trace;
-    std::vector<double> score; // true scores
+    std::vector<double> score; // true scores, in bits (exact: see score_t)
   };
 
   /*** Stitching overlapping streams (StreamScheduler) ***/
@@ -274,9 +274,9 @@ private:
     std::vector<PathCell> end;   // the cell each path ends in
     std::vector<PathCell> enter; // the cell it goes on in before its first
     std::vector<std::vector<int>> trace;
-    // Score of each column less scoreBase (float is as precise as the
-    // repeats' own scores, which are floats from the path's start)
-    std::vector<std::vector<float>> score;
+    // Score of each column less scoreBase, in score units: exact, and in
+    // range (the path's columns were all in the matrix)
+    std::vector<std::vector<score_t>> score;
     std::vector<double> scoreBase;
     // BeginProvisional: as ExtractJob::settled, for the segment's columns.
     // Every path goes through these cells: none ends before one (it would
@@ -321,7 +321,8 @@ private:
   unsigned long long n = 0;            // symbols in the buffer
   unsigned long long scanFrom = 1;     // first column not committed
   unsigned long base = 0;              // coordinate of buf->seq[0]
-  double offset = 0;                   // true score = stored score + offset
+  // True score = stored score + offset, in score units
+  long long offset = 0;
   unsigned long sinceAnchor = 0; // symbols since the indel rows were redone
 
   // The repeats of the committed paths are extracted apart from the

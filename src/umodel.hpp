@@ -19,12 +19,12 @@
 // CalculateColumns uses the team for at least this many columns
 #define WAVE_MIN_COLUMNS 64
 
-// Floats per window position that the blocked kernel keeps (see
+// Scores per window position that the blocked kernel keeps (see
 // PositionEmissions).
 #define POSITION_EMISSION_ARRAYS 10ULL
 
 // Whether a model with these indel counts fills its steady columns with the
-// blocked kernel, which also keeps POSITION_EMISSION_ARRAYS floats per window
+// blocked kernel, which also keeps POSITION_EMISSION_ARRAYS scores per window
 // position. With fewer than two full blocks per order the fused scalar kernel
 // is faster.
 inline bool UsesBlockedKernel(unsigned long long maxInsertions,
@@ -44,13 +44,15 @@ inline bool UsesBlockedKernel(unsigned long long maxInsertions,
 // now and refills from the first one that differs, then fills up to the
 // current position (never ahead of it). The cached values are therefore
 // always those the general path would compute from the live sequence. Every
-// value is refilled when any bit of mscore or bscore changes.
+// value is refilled when mscore or bscore changes.
 class PositionEmissions {
 public:
   size_t filled = 0; // Positions 0..filled hold values
 
-  const float *Against(symbol y) const { return &values[(size_t)y * stride]; }
-  const float *From(symbol x) const {
+  const score_t *Against(symbol y) const {
+    return &values[(size_t)y * stride];
+  }
+  const score_t *From(symbol x) const {
     return &values[(5 + (size_t)x) * stride];
   }
 
@@ -58,21 +60,26 @@ public:
   // values for their current symbols and these mscore and bscore; back is
   // how far back the column reads.
   void Fill(const symbol *seq, size_t seqLen, size_t upto, size_t back,
-            const float mscore[5][5], const float bscore[5]);
+            const score_t mscore[5][5], const score_t bscore[5]);
 
 private:
-  uint32_t mscoreBits[5][5] = {};
-  uint32_t bscoreBits[5] = {};
-  float diff[5][5] = {};
+  score_t mscoreSeen[5][5] = {};
+  score_t bscoreSeen[5] = {};
+  score_t diff[5][5] = {};
   std::vector<symbol> symbols;
   size_t stride = 0;
-  std::vector<float> values;
+  std::vector<score_t> values;
 };
 class UModel {
   friend struct SparseWalk;
 
 public:
   UMatrix *matrix;
+  // The model's size, as its matrix has it: orders with the background
+  // (-p + 1), and indel cells per order at most
+  unsigned long long periods = 0;
+  unsigned long long insertions = 0;
+  unsigned long long deletions = 0;
 
   // (tp = transition probabilities)
   float tp_zeroToMatch = 0.01;
@@ -99,11 +106,13 @@ public:
 
   float windowedWeight = 0.75;
 
-  float logmp[5][5];
-  float lbp[5][5];
-  float mscore[5][5];
-  float bscore[5];
-  float tscore[4][4];
+  // The scores, in units of 1 / SCORE_SCALE bits (see score_t), set by
+  // CalculateScores from the probabilities above
+  score_t mscore[5][5];
+  score_t bscore[5];
+  score_t tscore[4][4];
+  score_t decayScore = 0;       // periodDecay, per order
+  score_t decayOffsetScore = 0; // periodDecayOffset
 
   bool immediateTransitionToRepeat = false;
   bool adjustMatchMismatchMatrix = true;
@@ -113,9 +122,20 @@ public:
 
   void CalculateScores(); // Needs to be called before general use
 
-  float PreviousEmissionScore(SequenceWindow *seq, int index, int order, int d);
+  // The most columns a matrix of this model can have with every score it
+  // holds in range (see MAX_SCORE_ABOVE)
+  unsigned long long MaxExactColumns() const;
+  // Throws an UltraError if matrixLength is more than that
+  // (Settings::assign_settings checks the buffer before this).
+  void CheckScoreRange(unsigned long long matrixLength) const;
 
-  float EmissionScore(SequenceWindow *seq, int index, int order);
+  // t * n, for a transition score t taken n times
+  static score_t Times(score_t t, long long n) { return (score_t)(t * n); }
+
+  score_t PreviousEmissionScore(SequenceWindow *seq, int index, int order,
+                                int d);
+
+  score_t EmissionScore(SequenceWindow *seq, int index, int order);
 
   void CalculateCurrentColumn(SequenceWindow *seq, int nucIndex,
                               bool *canBeRepetitive = NULL);
@@ -124,8 +144,8 @@ public:
   // Recomputes the insertion and deletion rows of the last complete column
   // from the match scores and the sequence, as their first column computes
   // them. Every later column updates them from the column before (adding the
-  // change of a sliding sum), so their rounding errors add up column after
-  // column; call this periodically on long runs.
+  // change of a sliding sum); with exact scores the two agree, so this only
+  // makes sure of it.
   void ReanchorIndelCells(SequenceWindow *seq);
 
   // Fill steady-state columns with the fast kernels (the result is the same
@@ -150,15 +170,15 @@ private:
   // An insertion or deletion cell's score in the first column it can be in,
   // from the match score it comes from (CalculateGeneralRows and
   // ReanchorIndelCells)
-  float FirstInsertionScore(SequenceWindow *seq, int nucIndex,
-                            float parentScore, const cell &d);
-  float FirstDeletionScore(SequenceWindow *seq, int nucIndex, float parentScore,
-                           const cell &d);
+  score_t FirstInsertionScore(SequenceWindow *seq, int nucIndex,
+                              score_t parentScore, const cell &d);
+  score_t FirstDeletionScore(SequenceWindow *seq, int nucIndex,
+                             score_t parentScore, const cell &d);
   PositionEmissions positionEmissions;
   // Per-order scratch for the steady-state column
-  std::vector<float> orderBest;
+  std::vector<score_t> orderBest;
   std::vector<int> orderBestFrom;
-  std::vector<float> orderEs;
+  std::vector<score_t> orderEs;
 
   void CalculateGeneralRows(SequenceWindow *seq, int nucIndex, int startRow);
   void SteadyColumn(const symbol *seq, size_t i, size_t nOrders);
@@ -166,12 +186,13 @@ private:
   // background row: bg (from row bgFrom) is the running maximum of the exits
   // to it, which these orders raise.
   void SteadyOrders(const symbol *seq, size_t i, size_t cur, size_t oFrom,
-                    size_t oTo, float &bg, int &bgFrom);
+                    size_t oTo, score_t &bg, int &bgFrom);
   void CalculateSteadyColumnFused(const symbol *seq, size_t i, size_t cur,
-                                  size_t oFrom, size_t oTo, float &bg,
+                                  size_t oFrom, size_t oTo, score_t &bg,
                                   int &bgFrom);
   void CalculateSteadyColumn(const symbol *seq, size_t i, size_t cur,
-                             size_t oFrom, size_t oTo, float &bg, int &bgFrom);
+                             size_t oFrom, size_t oTo, score_t &bg,
+                             int &bgFrom);
   // Sharing orders among a team (PlanTeam, Share)
   std::vector<double> columnCells; // cells of orders below o, by o
   std::vector<double> anchorCost;  // ReanchorIndelCells's, likewise
@@ -188,6 +209,8 @@ private:
 public:
 
   UModel(int maxPeriod, int maxInsertions, int maxDeletions, int matrixLength);
+  // The scores only (CalculateScores, MaxExactColumns), without a matrix
+  UModel(int maxPeriod, int maxInsertions, int maxDeletions);
 
   ~UModel();
 };

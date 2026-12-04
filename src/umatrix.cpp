@@ -3,6 +3,7 @@
 
  */
 
+#include "UltraError.hpp"
 #include "umatrix.hpp"
 #include <algorithm>
 #include <cassert>
@@ -29,14 +30,18 @@ void UMatrix::MoveTo(unsigned long long col) {
 }
 
 void UMatrix::RecordHistory(unsigned long long col) {
-  float *full = ScoreColumn(col);
+  score_t *full = ScoreColumn(col);
   for (unsigned long long o = 0; o < maxPeriod; ++o)
     history[o * historyStride + col] = full[matchRows[o]];
 }
 
-float UMatrix::ScoreAt(unsigned long long col, int row) const {
+double UMatrix::BitsAt(unsigned long long col, int row) const {
   if (pathScores != NULL)
     return pathScores[col];
+  return ScoreBits(ScoreAt(col, row));
+}
+
+score_t UMatrix::ScoreAt(unsigned long long col, int row) const {
   cell d = cellDescriptions[row];
   if (d.type == CT_MATCH || d.type == CT_BACKGROUND)
     return HistoryAt(col, d.order);
@@ -50,8 +55,8 @@ float UMatrix::ScoreAt(unsigned long long col, int row) const {
 
 // The score of row in the column d before the current one (d = 0 is the
 // current column, read as it is being filled).
-float UMatrix::PreviousScore(int row, int d) {
-  float s = NEG_INF;
+score_t UMatrix::PreviousScore(int row, int d) {
+  score_t s = NEG_INF;
 
   if (d < length) {
     unsigned long long c = currentColumnIndex - d;
@@ -235,17 +240,16 @@ void UMatrix::CreateMatrix() {
 
   // Allocate matrices
   historyStride = length + 1;
-  fullColumns = (float *)calloc(2 * cellsPerColumn, sizeof(float));
-  history = (float *)calloc((maxPeriod + 1) * historyStride, sizeof(float));
+  fullColumns = (score_t *)calloc(2 * cellsPerColumn, sizeof(score_t));
+  history =
+      (score_t *)calloc((maxPeriod + 1) * historyStride, sizeof(score_t));
   tracebackMatrix = (int *)malloc(sizeof(int) * (maxPeriod + 1) * (length + 1));
   tracebackColumns = (int **)malloc(sizeof(int *) * (length + 1));
   if (fullColumns == NULL || history == NULL || tracebackMatrix == NULL ||
       tracebackColumns == NULL) {
-    fprintf(stderr,
-            "Error: out of memory for a matrix of %llu columns of periods up "
-            "to %llu (see --matrix_buffer and --mem)\n",
-            (unsigned long long)length, (unsigned long long)maxPeriod - 1);
-    exit(1);
+    ThrowError("Error: out of memory for a matrix of %llu columns of periods "
+               "up to %llu (see --matrix_buffer and --mem)",
+               (unsigned long long)length, (unsigned long long)maxPeriod - 1);
   }
 
   // Assign columns of the traceback matrix
@@ -284,7 +288,7 @@ UMatrix::UMatrix(int maximumPeriod, int maximumInsertions, int maximumDeletions,
 }
 
 UMatrix UMatrix::PathView(cell *descriptions, unsigned long long cells,
-                          int *trace, const float *scores,
+                          int *trace, const double *scores,
                           unsigned long long len) {
   UMatrix v;
   v.maxPeriod = 0;
@@ -353,9 +357,9 @@ UMatrix::~UMatrix() {
 
 int UMatrix::BestRowAt(unsigned long long col) const {
   int row = 0;
-  float best = HistoryAt(col, 0);
+  score_t best = HistoryAt(col, 0);
   for (unsigned long long o = 1; o < maxPeriod; ++o) {
-    float v = HistoryAt(col, (int)o);
+    score_t v = HistoryAt(col, (int)o);
     if (v > best) {
       row = matchRows[o];
       best = v;
@@ -684,7 +688,7 @@ void UMatrix::Settled(unsigned long long lastCol, unsigned long long minCol,
   }
 }
 
-void UMatrix::ShiftColumns(unsigned long long shift, float adjustment) {
+void UMatrix::ShiftColumns(unsigned long long shift, score_t adjustment) {
   if (shift == 0)
     return;
   if ((shift & 1) != 0 || shift > previousColumnIndex) {
@@ -693,13 +697,17 @@ void UMatrix::ShiftColumns(unsigned long long shift, float adjustment) {
   }
   const unsigned long long keep = previousColumnIndex - shift + 1;
 
+  // A cell no path reaches yet stays NEG_INF.
+  auto adjust = [adjustment](score_t v) {
+    return v == NEG_INF ? v : (score_t)(v + adjustment);
+  };
   for (unsigned long long o = 0; o < maxPeriod + 1; ++o) {
-    float *h = history + o * historyStride;
+    score_t *h = history + o * historyStride;
     for (unsigned long long k = 0; k < keep; ++k)
-      h[k] = h[k + shift] + adjustment;
+      h[k] = adjust(h[k + shift]);
   }
   for (unsigned long long r = 0; r < 2 * cellsPerColumn; ++r)
-    fullColumns[r] += adjustment;
+    fullColumns[r] = adjust(fullColumns[r]);
 
   const unsigned long long rowsPer = maxPeriod + 1;
   std::copy(tracebackMatrix + shift * rowsPer,

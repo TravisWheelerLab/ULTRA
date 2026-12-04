@@ -81,6 +81,12 @@ public:
 
   // Read id of the last batch delivered
   unsigned long long activeReadID = 0;
+
+  // Writing the output failed (with this reason): nothing more is written
+  // or analysed, and AnalyzeFile throws an UltraError once the threads are
+  // done (StreamScheduler stops reading when it sees this).
+  std::string outputError;
+  bool OutputFailed() const { return !outputError.empty(); }
   void OutputRepeats(bool flush = false);
   void OutputRepeat(RepeatRegion *r, bool isSubRep = false);
 

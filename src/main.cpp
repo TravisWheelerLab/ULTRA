@@ -1,6 +1,7 @@
 #include "cli.hpp"
 #include "mask.hpp"
 #include "ultra.hpp"
+#include "UltraError.hpp"
 #include <new> // for std::bad_alloc
 #include <string>
 #include <sys/stat.h>
@@ -222,6 +223,8 @@ int main(int argc, const char *argv[]) {
     std::cerr << "Try running: ultra --mem <your arguments> to see expected "
                  "memory usage"
               << std::endl;
+  } catch (const UltraError &e) {
+    std::cerr << e.what() << std::endl;
   } catch (const std::exception &e) {
     std::cerr << "Standard exception caught: " << e.what() << std::endl;
   } catch (...) {

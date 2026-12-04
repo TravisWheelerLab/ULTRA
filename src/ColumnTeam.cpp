@@ -79,12 +79,11 @@ void ColumnTeam::Run(Work w, void *a) {
     SpinPause();
 }
 
-void ColumnTeam::Help(const std::atomic<bool> *stop) {
+void ColumnTeam::Help(unsigned long long dismissal,
+                      const std::atomic<bool> *stop) {
   if (!open.load(std::memory_order_acquire))
     return;
   helpers.fetch_add(1, std::memory_order_acq_rel);
-  const unsigned long long dismissal =
-      dismissals.load(std::memory_order_acquire);
   unsigned long long last = 0;   // the generation of the last run it joined
   unsigned long long latest = 0; // and of the last it saw
   double idleSince = Now();

@@ -4,7 +4,7 @@
  Contains definitions for cell information and the general matrix used by ULTRA
 
  UMatrix contains two separate matrix spaces:
-    a float based score matrix used to store scores
+    a score matrix (score_t, see below)
     an int based transition matrix used to store transitions
         To save memory, the transition matrix only describes transitions
         from CT_BACKGROUND and CT_MATCH cells.
@@ -18,12 +18,36 @@
 #define umatrix_hpp
 
 #include "Symbol.hpp"
+#include <stdint.h>
 #include <stdlib.h>
 #include <vector>
 
-/*** CELL AND CELL_TYPE ***/
+/*** SCORES ***/
 
-#define NEG_INF (-10000000000000.0)
+// Scores are integers: log2 odds in units of 1 / SCORE_SCALE. The model's
+// scores are rounded to these units (UModel::CalculateScores), so every sum
+// is exact, and the result does not depend on where the scores were last
+// shifted (SequenceStream::Shift), on the matrix buffer or on the threads.
+typedef int32_t score_t;
+const double SCORE_SCALE = 1024.0;
+// A cell no path reaches yet (before its first column): below every score a
+// path can have, with room to add a few transitions without overflowing.
+const score_t NEG_INF = -(score_t)(3 << 29); // -1.6e9
+// The score of a probability of 0 (such as --ii 0 or -m 1), in bits: finite,
+// so that sums of scores stay exact and in range, and low enough that a path
+// almost never takes it.
+const double ZERO_PROBABILITY_BITS = -64.0;
+// Every score the matrix holds lies between -MAX_SCORE_BELOW and
+// MAX_SCORE_ABOVE: above NEG_INF, and clear of overflow when a few
+// transitions and emissions are added (checked for the model and buffer by
+// UModel::CheckScoreRange).
+const double MAX_SCORE_BELOW = 1.4e9;
+const double MAX_SCORE_ABOVE = 1.9e9;
+
+// Score units to log2 odds, exactly (as a double)
+inline double ScoreBits(long long units) { return (double)units / SCORE_SCALE; }
+
+/*** CELL AND CELL_TYPE ***/
 
 typedef unsigned char cell_type;
 
@@ -90,8 +114,8 @@ public:
   unsigned long long length;         // Number of columns in matrix
   unsigned long long cellsPerColumn; // Number of rows in matrix
 
-  float *fullColumns = NULL;     // 2 * cellsPerColumn
-  float *history = NULL;         // (maxPeriod + 1) * historyStride
+  score_t *fullColumns = NULL;   // 2 * cellsPerColumn
+  score_t *history = NULL;       // (maxPeriod + 1) * historyStride
   unsigned long long historyStride = 0; // length + 1
   int *matchRows = NULL;         // The row of each order's match cell
                                  // (maxPeriod entries; entry 0 is row 0)
@@ -104,8 +128,8 @@ public:
   unsigned long long currentColumnIndex;
   unsigned long long previousColumnIndex;
 
-  float *currentScoreColumn = NULL;
-  float *previousScoreColumn = NULL;
+  score_t *currentScoreColumn = NULL;
+  score_t *previousScoreColumn = NULL;
 
   int *currentTracebackColumn = NULL;
 
@@ -119,11 +143,11 @@ public:
     return col == currentColumnIndex || col == previousColumnIndex;
   }
   // Every row of the previous or the current column.
-  float *ScoreColumn(unsigned long long col) const {
+  score_t *ScoreColumn(unsigned long long col) const {
     return fullColumns + (col & 1) * cellsPerColumn;
   }
   // The background (order 0) or order-order match score of column col.
-  float HistoryAt(unsigned long long col, int order) const {
+  score_t HistoryAt(unsigned long long col, int order) const {
     return history[(unsigned long long)order * historyStride + col];
   }
   // Copies the background and match rows of column col, which must be
@@ -131,8 +155,11 @@ public:
   void RecordHistory(unsigned long long col);
   // The score of row in column col. Background and match rows are kept for
   // every column; insertion and deletion rows only for the previous and the
-  // current column.
-  float ScoreAt(unsigned long long col, int row) const;
+  // current column. Not for a PathView (see PathScoreAt).
+  score_t ScoreAt(unsigned long long col, int row) const;
+  // The score of row in column col in bits: ScoreAt, or for a PathView the
+  // path's score at col (exact either way).
+  double BitsAt(unsigned long long col, int row) const;
 
   void MoveMatrixForward();
   // Makes col the current column, after columns up to col - 1 were filled
@@ -140,7 +167,7 @@ public:
   void MoveTo(unsigned long long col);
 
   // The score of row in the column d before the current one.
-  float PreviousScore(int row, int d);
+  score_t PreviousScore(int row, int d);
 
   void RestartMatrix();
 
@@ -202,14 +229,14 @@ public:
   // scores, history, tracebacks and the traceback path. adjustment is added to
   // every kept score. shift must be even (full columns are kept by parity)
   // and leave the steady-state bounds satisfied.
-  void ShiftColumns(unsigned long long shift, float adjustment);
+  void ShiftColumns(unsigned long long shift, score_t adjustment);
 
   // A view onto a stored path, for GetNextRepeat and RepeatRegion: only
-  // cellDescriptions, cellsPerColumn, traceback (trace) and ScoreAt, which
-  // returns pathScores[col], are valid. Allocates and frees nothing; used by
+  // cellDescriptions, cellsPerColumn, traceback (trace) and BitsAt, which
+  // returns pathScores[col] (in bits), are valid. Allocates and frees nothing; used by
   // SequenceStream to build repeats from the paths it keeps.
   static UMatrix PathView(cell *descriptions, unsigned long long cells,
-                          int *trace, const float *pathScores,
+                          int *trace, const double *pathScores,
                           unsigned long long length);
   UMatrix(UMatrix &&other) noexcept; // views only
   UMatrix(const UMatrix &) = delete;
@@ -224,7 +251,7 @@ public:
 
 private:
   UMatrix() = default;
-  const float *pathScores = NULL; // set for a PathView
+  const double *pathScores = NULL; // set for a PathView
   bool ownsMemory = true;
   long long maxJump = 0; // MaxTracebackJump
   // Survivors work space: the paths pending at each column, by column

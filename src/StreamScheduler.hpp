@@ -65,6 +65,7 @@ private:
 
   struct Chunk {
     size_t index = 0;
+    size_t limit = 0; // windows it takes at most
     unsigned long seqID = 0;
     std::string name;
     unsigned long start = 0;
@@ -121,7 +122,11 @@ private:
 
   size_t workers = 1;
   size_t horizon = 0;      // chunks read ahead (see ReadWindows)
-  size_t chunkWindows = 0; // windows of a chunk
+  size_t chunkWindows = 0; // windows of a chunk (at most, see ChunkLimit)
+  // Without a plan (the input's length unknown, as on a pipe), chunks grow
+  // along each sequence from the smallest (see ChunkLimit).
+  bool growChunks = false;
+  size_t seqWindows = 0; // windows of the open sequence in earlier chunks
   unsigned long coldStart = 0; // StreamColdStart: no stitch before it
   unsigned long minCheckStep = 0; // the columns a stream keeps (shortest
                                   // step between looks for a stitch)
@@ -129,7 +134,10 @@ private:
   std::mutex lock;
   std::condition_variable changed;
   std::deque<Chunk *> unwritten;              // in order
-  std::vector<std::unique_ptr<Chunk>> chunks; // all, until the end
+  // Chunks not yet freed (see FreeChunks), in order; the first has index
+  // firstChunk.
+  std::deque<std::unique_ptr<Chunk>> chunks;
+  size_t firstChunk = 0;
   std::vector<SequenceWindow *> released;     // for the reader
   std::vector<size_t> reading;                // chunk each stream reads
   std::vector<ColumnTeam *> teams;            // of each running stream
@@ -143,9 +151,11 @@ private:
   void Plan();
   void Worker(size_t me);
   // All under lock:
-  bool ReadWindows();
+  bool ReadWindows(std::unique_lock<std::mutex> &lk);
   bool WriteChunks(std::unique_lock<std::mutex> &lk);
+  void FreeChunks();
   Chunk *NewChunk(const SequenceWindow *first, bool newSequence);
+  size_t ChunkLimit() const;
   size_t TeamToHelp() const; // a worker, or workers for none
   void HelpTeam(size_t w, std::unique_lock<std::mutex> &lk,
                 const std::atomic<bool> *stop);

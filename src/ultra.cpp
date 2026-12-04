@@ -3,6 +3,7 @@
 //  ultraP
 //
 
+#include "UltraError.hpp"
 #include <cerrno>
 #include <climits>
 #include <cmath>
@@ -14,14 +15,14 @@ const unsigned long long Ultra::JOIN_READS;
 
 void Ultra::AnalyzeFile() {
 
-  if (numberOfThreads <= 0) {
-    fprintf(stderr, "Number of threads must be greater than 0.\n");
-    exit(1);
-  }
+  if (numberOfThreads <= 0)
+    ThrowError("Number of threads must be greater than 0.");
   reader->fastaReader->shuffle = shuffleSequence;
   OutputULTRASettings();
   InitializeWriter();
   AnalyzeFileStreaming();
+  if (OutputFailed())
+    ThrowError("Error writing output: %s", outputError.c_str());
 }
 
 void Ultra::InitializeWriter() {
@@ -99,6 +100,12 @@ void Ultra::ProcessRepeat(RepeatRegion *r, SequenceWindow *sequence,
 void Ultra::DeliverRepeats(std::vector<RepeatRegion *> &repeats) {
   if (repeats.empty())
     return;
+  if (OutputFailed()) {
+    for (auto r : repeats)
+      delete r;
+    repeats.clear();
+    return;
+  }
   ++activeReadID;
   for (auto r : repeats)
     r->readID = activeReadID;
@@ -122,7 +129,7 @@ void Ultra::AnalyzeFileStreaming() {
     unsigned long seqID = 0;
     std::vector<RepeatRegion *> repeats;
     SequenceWindow *w = GetSequenceWindow(nullptr);
-    while (w != nullptr || !reader->DoneReadingFile()) {
+    while ((w != nullptr || !reader->DoneReadingFile()) && !OutputFailed()) {
       if (w != nullptr) {
         if (!active || w->seqID != seqID) {
           if (active)
@@ -157,6 +164,16 @@ void Ultra::AnalyzeFileStreaming() {
 // than JOIN_READS back (all of them when flush, which also ends the
 // writers).
 void Ultra::OutputRepeats(bool flush) {
+  if (OutputFailed()) {
+    // Nothing more is written; at the end the error is thrown (with threads
+    // running, it is noted and the analysis winds down, see OutputFailed).
+    for (auto r : outRepeats)
+      delete r;
+    outRepeats.clear();
+    if (flush)
+      ThrowError("Error writing output: %s", outputError.c_str());
+    return;
+  }
 
   if (!flush && settings->disable_streaming_out)
     return;
@@ -242,12 +259,15 @@ void Ultra::OutputRepeats(bool flush) {
       writer->EndWriter();
   }
 
-  // A write error (a full disk, say) ends the run. A closed pipe ends it
-  // with SIGPIPE before this.
+  // A write error (a full disk, say) ends the run (a closed pipe ends it
+  // with SIGPIPE before this): noted here, where threads may be running, and
+  // thrown once they are done.
   for (auto out : outs) {
     if (fflush(out) != 0 || ferror(out)) {
-      fprintf(stderr, "Error writing output: %s\n", strerror(errno));
-      exit(1);
+      outputError = strerror(errno);
+      if (flush)
+        ThrowError("Error writing output: %s", outputError.c_str());
+      return;
     }
   }
 }
@@ -325,9 +345,7 @@ Ultra::Ultra(Settings *s) {
         std::string ultra_path = settings->out_file + ".tsv";
         FILE *out = fopen(ultra_path.c_str(), "w");
         if (out == NULL) {
-          fprintf(stderr, "Unable to open output file %s\n",
-                  ultra_path.c_str());
-          exit(1);
+          ThrowError("Unable to open output file %s", ultra_path.c_str());
         }
         outs.push_back(out);
         writers.push_back(new TabFileWriter());
@@ -337,8 +355,7 @@ Ultra::Ultra(Settings *s) {
         std::string json_path = settings->out_file + ".json";
         FILE *out = fopen(json_path.c_str(), "w");
         if (out == NULL) {
-          fprintf(stderr, "Unable to open output file %s\n", json_path.c_str());
-          exit(1);
+          ThrowError("Unable to open output file %s", json_path.c_str());
         }
         outs.push_back(out);
         writers.push_back(new JSONFileWriter());
@@ -348,8 +365,7 @@ Ultra::Ultra(Settings *s) {
         std::string bed_path = settings->out_file + ".bed";
         FILE *out = fopen(bed_path.c_str(), "w");
         if (out == NULL) {
-          fprintf(stderr, "Unable to open output file %s\n", bed_path.c_str());
-          exit(1);
+          ThrowError("Unable to open output file %s", bed_path.c_str());
         }
         outs.push_back(out);
         writers.push_back(new BEDFileWriter());
@@ -359,9 +375,8 @@ Ultra::Ultra(Settings *s) {
     else {
       FILE *out = fopen(settings->out_file.c_str(), "w");
       if (out == NULL) {
-        fprintf(stderr, "Unable to open output file %s\n",
-                settings->out_file.c_str());
-        exit(1);
+        ThrowError("Unable to open output file %s",
+                   settings->out_file.c_str());
       }
       outs.push_back(out);
       if (settings->ultra_out)
@@ -376,9 +391,8 @@ Ultra::Ultra(Settings *s) {
     if (!settings->hide_settings) {
       settings_out = fopen(settings_file_path.c_str(), "w");
       if (settings_out == NULL) {
-        fprintf(stderr, "Unable to open settings output file %s\n",
-                settings_file_path.c_str());
-        exit(1);
+        ThrowError("Unable to open settings output file %s",
+                   settings_file_path.c_str());
       }
     }
 
@@ -410,22 +424,9 @@ Ultra::Ultra(Settings *s) {
     UModel *mod = new UModel(settings->max_period + 1, settings->max_insert,
                              settings->max_delete, matrixLength);
 
-    mod->periodDecay = settings->period_decay;
-
-    mod->SetMatchProbabilities(settings->match_probability);
-    mod->SetATCGProbabilities(settings->a_freq, settings->t_freq,
-                              settings->c_freq, settings->g_freq);
-
-    mod->tp_zeroToMatch = settings->transition_nr;
-    mod->tp_matchToZero = settings->transition_rn;
-
-    mod->tp_matchToInsertion = settings->transition_ri;
-    mod->tp_matchToDeletion = settings->transition_rd;
-
-    mod->tp_consecutiveInsertion = settings->transition_ii;
-    mod->tp_consecutiveDeletion = settings->transition_dd;
-
-    mod->CalculateScores();
+    settings->configure_model(mod);
+    if (i == 0)
+      mod->CheckScoreRange((unsigned long long)matrixLength);
 
     models.push_back(mod);
   }

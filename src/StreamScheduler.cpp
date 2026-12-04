@@ -148,12 +148,15 @@ bool StreamScheduler::ChunkRun::StitchTo(Chunk *next) {
   struct WalkEnd {
     SequenceStream &s;
     ColumnTeam *team;
+    std::condition_variable &changed;
     ~WalkEnd() {
       s.EndWalk();
-      if (team != nullptr)
+      if (team != nullptr) {
         team->Open();
+        changed.notify_all(); // it can be helped again (TeamToHelp)
+      }
     }
-  } walkEnd{stream, team};
+  } walkEnd{stream, team, sched->changed};
   // It stitches at the latest cell, past next's warm-up, that both streams
   // settle: this stream's best path into it, next's out of it (see
   // SequenceStream::SettledCell). Until there is one it goes on, looking
@@ -266,6 +269,7 @@ void StreamScheduler::ChunkRun::TakeOver(Chunk *next) {
 
 void StreamScheduler::ChunkRun::Run() {
   sched->reading[me] = own->index;
+  sched->changed.notify_all(); // it can be helped (TeamToHelp)
   own->stream = &stream;
   const bool final = own->startFinal;
   lk.unlock();
@@ -446,6 +450,7 @@ StreamScheduler::StreamScheduler(Ultra *u) {
 // (Settings::stream_pool_windows).
 void StreamScheduler::Plan() {
   chunkWindows = (size_t)settings->stream_chunk_windows();
+  growChunks = settings->stream_chunk == 0 && workers > 1;
   horizon = Settings::stream_horizon_chunks(workers);
   stats.chunkSymbols = (unsigned long long)chunkWindows * reader->maxSeqLength;
 
@@ -456,11 +461,30 @@ void StreamScheduler::Plan() {
   minCheckStep = (unsigned long)StreamKeepColumns(p, ins, del);
 }
 
+// The windows of the next chunk. Planned, every chunk has chunkWindows.
+// Otherwise a chunk has about 1 / workers of the windows of its sequence
+// read before it (from STREAM_MIN_CHUNK_WINDOWS up to chunkWindows): the
+// first chunks give every thread work at once, and on a sequence shorter
+// than workers chunks of chunkWindows the last ones are still about a
+// thread's share of it, instead of leaving most threads idle. Each boundary
+// costs a little (see StreamScheduler.hpp), and there are about workers
+// times the log of the sequence's length in chunks more of them.
+size_t StreamScheduler::ChunkLimit() const {
+  if (!growChunks)
+    return chunkWindows;
+  size_t share = (seqWindows + workers - 1) / workers;
+  return std::min(chunkWindows,
+                  std::max((size_t)STREAM_MIN_CHUNK_WINDOWS, share));
+}
+
 StreamScheduler::Chunk *StreamScheduler::NewChunk(const SequenceWindow *first,
                                                   bool newSequence) {
   chunks.emplace_back(new Chunk());
   Chunk *c = chunks.back().get();
-  c->index = chunks.size() - 1;
+  c->index = firstChunk + chunks.size() - 1;
+  if (newSequence)
+    seqWindows = 0;
+  c->limit = ChunkLimit();
   c->seqID = first->seqID;
   c->name = first->sequenceName;
   c->start = first->start;
@@ -474,9 +498,20 @@ StreamScheduler::Chunk *StreamScheduler::NewChunk(const SequenceWindow *first,
 }
 
 // Reads windows into chunks; true when it did anything.
-bool StreamScheduler::ReadWindows() {
+bool StreamScheduler::ReadWindows(std::unique_lock<std::mutex> &lk) {
   if (readingDone)
     return false;
+  if (ultra->OutputFailed()) {
+    // Nothing more will be written: end the input here, so that the streams
+    // finish what they have and Run returns (AnalyzeFile then throws).
+    readingDone = true;
+    if (open != nullptr) {
+      open->complete = true;
+      open->lastInSeq = true;
+    }
+    changed.notify_all();
+    return true;
+  }
   // Measured from the chunks streams are reading, not from the first chunk
   // not yet written: a stream that takes chunks over leaves its own chunk
   // unwritten behind it.
@@ -485,21 +520,32 @@ bool StreamScheduler::ReadWindows() {
     if (r != NOT_READING && r < first)
       first = r;
   if (first == NOT_READING)
-    first = unwritten.empty() ? chunks.size() : unwritten.front()->index;
+    first = unwritten.empty() ? firstChunk + chunks.size()
+                              : unwritten.front()->index;
   size_t openIndex = open == nullptr ? 0 : open->index;
+  bool filled = false;
   if (reader->ReadyWindowsSize() == 0 && !reader->DoneReadingFile() &&
-      openIndex <= first + horizon)
+      reader->WaitingWindowsSize() > 0 && openIndex <= first + horizon) {
+    // Only this thread uses the reader, and the windows it fills are none
+    // of a chunk's: the streams need not wait for the file meanwhile.
+    lk.unlock();
     reader->FillWindows(workers);
+    lk.lock();
+    filled = true;
+  }
 
-  bool progress = false;
+  // With the lock let go, what was notified meanwhile is looked at again
+  // (see Run).
+  bool progress = filled;
   SequenceWindow *w;
   while ((w = reader->GetReadyWindow()) != nullptr) {
     progress = true;
     bool newSeq = open == nullptr || open->seqID != w->seqID;
-    if (newSeq || open->windows.size() >= chunkWindows) {
+    if (newSeq || open->windows.size() >= open->limit) {
       if (open != nullptr) {
         open->complete = true;
         open->lastInSeq = newSeq;
+        seqWindows += open->windows.size();
       }
       Chunk *c = NewChunk(w, newSeq);
       if (open != nullptr && !newSeq)
@@ -542,6 +588,31 @@ bool StreamScheduler::WriteChunks(std::unique_lock<std::mutex> &lk) {
     progress = true;
   }
   return progress;
+}
+
+// Frees the written chunks, in order, that nothing refers to any more: no
+// stream runs on it or reads it or a chunk before it (whose next it is), and
+// no chunk still to be written depends on it (ChunkRun::Finish reads its
+// tail). Kept until the end, they would take memory in proportion to the
+// number of sequences.
+void StreamScheduler::FreeChunks() {
+  while (!chunks.empty()) {
+    Chunk *c = chunks.front().get();
+    if (!unwritten.empty() && unwritten.front()->index <= c->index)
+      return;
+    if (c->stream != nullptr)
+      return;
+    for (size_t r : reading)
+      if (r != NOT_READING && r <= c->index)
+        return;
+    for (Chunk *d : unwritten)
+      if (d->dependsOn == c)
+        return;
+    for (auto r : c->repeats)
+      delete r;
+    chunks.pop_front();
+    ++firstChunk;
+  }
 }
 
 // Gives back the windows of c nobody will read again.
@@ -663,10 +734,13 @@ size_t StreamScheduler::TeamToHelp() const {
 void StreamScheduler::HelpTeam(size_t w, std::unique_lock<std::mutex> &lk,
                                const std::atomic<bool> *stop) {
   ColumnTeam *team = teams[w];
+  // Read under the lock, as DismissHelpers runs: a chunk that is waiting
+  // from now on sends this thread back.
+  const unsigned long long dismissal = team->Dismissals();
   ++helping[w];
   lk.unlock();
   auto t0 = std::chrono::steady_clock::now();
-  team->Help(stop);
+  team->Help(dismissal, stop);
   double t = Seconds(t0);
   lk.lock();
   --helping[w];
@@ -695,8 +769,9 @@ void StreamScheduler::Run() {
       reader->AddWaitingWindow(w);
     bool progress = !released.empty();
     released.clear();
-    progress |= ReadWindows();
+    progress |= ReadWindows(lk);
     progress |= WriteChunks(lk);
+    FreeChunks();
     if (readingDone && unwritten.empty())
       break;
     // Everything this waits for (windows released, chunks finished or

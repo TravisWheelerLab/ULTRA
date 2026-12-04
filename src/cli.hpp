@@ -5,7 +5,7 @@
 #ifndef ULTRA_CLI_HPP
 #define ULTRA_CLI_HPP
 
-#define ULTRA_VERSION_STRING "1.4.0"
+#define ULTRA_VERSION_STRING "1.4.1"
 
 // The default --matrix_buffer (the matrix columns a SequenceStream keeps):
 // STREAM_DEFAULT_BUFFER_MINIMUMS times the smallest buffer -p, -i and -d
@@ -46,6 +46,8 @@ const double STREAM_CHUNK_CELLS = 4.4e9;
 #include "CLI11.hpp"
 #include <string>
 #include <vector>
+
+class UModel;
 
 struct Settings {
   std::string args = "";
@@ -164,9 +166,15 @@ struct Settings {
   // Bytes of the matrix per kept column (see UMatrix: the score and
   // traceback of every order, and the blocked kernel's emission arrays).
   double matrix_bytes_per_column() const;
-  // Which limit set the default --matrix_buffer
-  enum class BufferLimit { Minimum, Floor };
+  // Which limit set the default --matrix_buffer: a multiple of the
+  // smallest, the floor, or the largest these settings allow (Scores)
+  enum class BufferLimit { Minimum, Floor, Scores };
   long long default_matrix_buffer(BufferLimit *why) const;
+  // The largest --matrix_buffer whose scores stay in range with these
+  // settings (see UModel::MaxExactColumns)
+  long long max_matrix_buffer() const;
+  // Sets mod's probabilities from these settings and computes its scores
+  void configure_model(UModel *mod) const;
   // Lowers threads to the fewest that analyse the input within PLAN_MIN_GAIN
   // (cli.cpp) of the predicted time of all of them (from the sequence
   // lengths in the input), unless force_threads, and sets stream_chunk. Only
